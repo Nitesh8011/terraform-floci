@@ -16,3 +16,15 @@ variable "account_access_key" {
 variable "primary_vpc" {
   type = string
 }
+
+variable "private_subnet_cidrs" {
+  type = list(string)
+}
+
+variable "public_subnet_cidrs" {
+  type = list(string)
+}
+
+variable "availability_zone" {
+  type = list(string)
+}
