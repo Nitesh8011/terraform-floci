@@ -1,4 +1,4 @@
-# staging = its own emulated Floci account (111111111111)
+# staging = its own emulated Floci account (222222222222)
 region             = "us-east-2"
 account_access_key = "222222222222"
 

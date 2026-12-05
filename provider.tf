@@ -9,7 +9,8 @@ terraform {
   backend "s3" {
     bucket = "floci-3tier-tf-state-bucket"
     key    = "terraform.tfstate"
-    region = "us-east-1"
+    # must match the bucket's real region (it was created in ap-south-1)
+    region = "ap-south-1"
     endpoints = {
       s3 = "http://localhost:4566"
     }

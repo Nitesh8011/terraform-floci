@@ -28,11 +28,11 @@ resource "aws_subnet" "public_subnets" {
 
   tags = {
     subnet = "public-subnet"
-    name   = "public subnet ${count.index + 1}"
+    Name   = "public subnet ${count.index + 1}"
   }
 }
 
 resource "aws_nat_gateway" "primary_nat_gateway" {
-  vpc_id = aws_vpc.primary_vpc.id
+  vpc_id            = aws_vpc.primary_vpc.id
   availability_mode = "regional"
 }

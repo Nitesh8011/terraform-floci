@@ -1,7 +1,8 @@
-.terraform
+# local terraform working dir and state
+.terraform/
 *.tfstate
 *.tfstate.backup
-.terraform.lock.hcl.floci-data
-.terraform.lock.hcl
+tfplan
 
-.floci-data
+# Floci emulator data
+.floci-data/
