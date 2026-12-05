@@ -7,7 +7,7 @@ so there is no cloud account and no bill.
 > This is a learning project. The code is written by hand, piece by piece, and the roadmap below
 > shows what is done and what comes next.
 
-## Target architectures
+## Target architecture
 
 ```mermaid
 flowchart TB
