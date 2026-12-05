@@ -41,4 +41,12 @@ provider "aws" {
     autoscaling = "http://localhost:4566"
     rds         = "http://localhost:4566"
   }
+
+  default_tags {
+    tags = {
+      Project     = "3-tier-arch"
+      Environment = terraform.workspace
+      ManagedBy   = "terraform"
+    }
+  }
 }

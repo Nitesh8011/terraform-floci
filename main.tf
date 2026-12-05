@@ -6,5 +6,5 @@ module "vpc_module" {
   cidr                 = var.primary_vpc
   private_subnet_cidrs = var.private_subnet_cidrs
   public_subnet_cidrs  = var.public_subnet_cidrs
-  azs = var.availability_zone
+  azs                  = var.availability_zone
 }

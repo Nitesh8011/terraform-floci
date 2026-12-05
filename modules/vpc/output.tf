@@ -1,9 +1,9 @@
 output "vpc_cidr" {
-  value= aws_vpc.primary_vpc.cidr_block
+  value = aws_vpc.primary_vpc.cidr_block
 }
 
 output "vpc_arn" {
-  value= aws_vpc.primary_vpc.arn
+  value = aws_vpc.primary_vpc.arn
 }
 
 output "public_subnet_cidrs" {
