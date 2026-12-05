@@ -1,0 +1,144 @@
+# terraform-floci: 3-Tier AWS Architecture (learning project)
+
+A hands-on project for learning Terraform by building a classic **3-tier architecture** on AWS.
+Everything runs locally against [Floci](https://github.com/floci-io/floci), an open-source AWS emulator,
+so there is no cloud account and no bill.
+
+> This is a learning project. The code is written by hand, piece by piece, and the roadmap below
+> shows what is done and what comes next.
+
+## Target architectures
+
+```mermaid
+flowchart TB
+    user([Users]) --> alb
+
+    subgraph vpc[VPC]
+        subgraph public[Public subnets: web tier]
+            alb[Application Load Balancer]
+            nat[NAT Gateway]
+        end
+        subgraph private[Private subnets: app tier]
+            asg[EC2 Auto Scaling Group]
+        end
+        subgraph data[Private subnets: data tier]
+            rds[(RDS database)]
+        end
+    end
+
+    alb --> asg
+    asg --> rds
+    asg -. outbound internet .-> nat
+```
+
+| Tier | Purpose | AWS services |
+|---|---|---|
+| Web | Accepts traffic from the internet | ALB, public subnets, Internet Gateway |
+| App | Runs the application, not reachable directly | EC2 + Auto Scaling, private subnets, NAT Gateway |
+| Data | Stores data, reachable only from the app tier | RDS, private subnets, security groups |
+
+## Roadmap
+
+- [x] Remote state in S3 with native lock file (`use_lockfile`)
+- [x] Separate environments (staging, production) as separate emulated accounts
+- [x] VPC module with public and private subnets across 2 AZs
+- [ ] NAT Gateway (in progress)
+- [ ] Internet Gateway and route tables
+- [ ] Security groups per tier
+- [ ] Web tier: Application Load Balancer
+- [ ] App tier: Launch template + Auto Scaling Group
+- [ ] Data tier: RDS
+- [ ] Move environments to Terragrunt (`live/<env>/<component>`)
+- [ ] CI/CD pipeline with GitHub Actions, tested locally with `act`
+
+## Repository layout
+
+```
+.
+├── provider.tf          # S3 backend + AWS provider pointed at Floci
+├── main.tf              # root module: wires modules together
+├── variable.tf          # root input variables
+├── staging.tfvars       # values for the staging environment
+├── production.tfvars    # values for the production environment
+└── modules/
+    └── vpc/             # VPC, subnets, NAT gateway
+```
+
+## Environments
+
+Each environment is a Terraform **workspace** with a matching `.tfvars` file. Floci treats the
+12-digit access key as the account ID, so each environment lives in its own emulated account.
+
+| Environment | Workspace | Account (access key) | Region | VPC CIDR |
+|---|---|---|---|---|
+| Staging | `staging` | `222222222222` | `us-east-2` | `10.20.0.0/16` |
+| Production | `production` | `333333333333` | `us-east-1` | `30.40.0.0/16` |
+
+## Prerequisites
+
+- [Docker](https://www.docker.com/)
+- [Terraform](https://developer.hashicorp.com/terraform/install) 1.10 or newer (needed for `use_lockfile`)
+- [AWS CLI](https://aws.amazon.com/cli/), only for creating the state bucket
+
+## Getting started
+
+### 1. Start Floci
+
+```bash
+docker run -d --name floci \
+  -p 4566:4566 \
+  -e FLOCI_STORAGE_MODE=persistent \
+  -v "$(pwd)/.floci-data:/app/data" \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  floci/floci:latest
+```
+
+`FLOCI_STORAGE_MODE=persistent` keeps emulated resources in `.floci-data/` across restarts.
+
+### 2. Create the state bucket (once)
+
+The backend expects the bucket in `ap-south-1`:
+
+```bash
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+aws --endpoint-url http://localhost:4566 --region ap-south-1 \
+  s3 mb s3://floci-3tier-tf-state-bucket
+```
+
+### 3. Deploy an environment
+
+```bash
+terraform init
+
+terraform workspace select -or-create=true staging
+terraform plan  -var-file=staging.tfvars -out=tfplan
+terraform apply tfplan
+```
+
+For production, use the `production` workspace with `production.tfvars`.
+**Always pair the workspace with its matching tfvars file.**
+
+### 4. Clean up
+
+```bash
+terraform destroy -var-file=staging.tfvars
+```
+
+## Useful commands
+
+```bash
+terraform fmt -recursive      # format all files
+terraform validate            # check syntax and types
+terraform workspace show      # which environment am I in?
+terraform state list          # what does Terraform manage here?
+```
+
+## Notes and lessons learned
+
+- **The backend region must match the bucket's real region.** The bucket was created with the
+  default AWS CLI region (`ap-south-1`), so the backend has to say `ap-south-1` too.
+- **Commit `.terraform.lock.hcl`.** It pins provider versions and checksums so every machine
+  and CI runner installs the same provider. It includes checksums for macOS and Linux.
+- **Never commit state.** `*.tfstate` lives in the S3 backend and is git-ignored.
+- **Inside a container (e.g. CI with `act`), `localhost` is the container itself.** Reach Floci
+  at `http://host.docker.internal:4566` instead.
