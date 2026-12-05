@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+#
+# Push the current branch, open (or reuse) its pull request, then run the
+# Terraform plan pipeline locally with act. The pipeline posts the plan as
+# a comment on the PR.
+#
+# Usage:
+#   scripts/pr.sh                  # PR into 3-tier-architecture
+#   BASE=master scripts/pr.sh      # PR into another branch
+#   SKIP_PLAN=1 scripts/pr.sh      # push + PR only, don't run act
+
+set -euo pipefail
+
+BASE="${BASE:-3-tier-architecture}"
+WORKFLOW=".github/workflows/terraform.yaml"
+PROTECTED_BRANCHES=(master 3-tier-architecture)
+
+die() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+# Run from the repo root, wherever the script is called from.
+cd "$(git rev-parse --show-toplevel)"
+
+# --- 1. Tools --------------------------------------------------------------
+for cmd in git gh terraform; do
+    command -v "$cmd" >/dev/null || die "'$cmd' is not installed"
+done
+gh auth status >/dev/null 2>&1 || die "gh is not logged in (run: gh auth login)"
+
+if [[ -z "${SKIP_PLAN:-}" ]]; then
+    command -v act >/dev/null || die "'act' is not installed (brew install act)"
+    docker info >/dev/null 2>&1 || die "Docker is not running"
+    [[ -s "$WORKFLOW" ]] || die "$WORKFLOW is missing or empty (or run with SKIP_PLAN=1)"
+fi
+
+# --- 2. Branch guard ---------------------------------------------------------
+BRANCH=$(git branch --show-current)
+[[ -n "$BRANCH" ]] || die "detached HEAD: check out a branch first"
+
+for protected in "${PROTECTED_BRANCHES[@]}"; do
+    if [[ "$BRANCH" == "$protected" ]]; then
+        die "refusing to open a PR from protected branch '$BRANCH'"
+    fi
+done
+
+# --- 3. Clean working tree ---------------------------------------------------
+# Checks below run on the files on disk; they must match what gets pushed.
+if [[ -n "$(git status --porcelain)" ]]; then
+    git status --short >&2
+    die "uncommitted changes: commit or stash them first"
+fi
+
+# --- 4. Fast local checks (fail before pushing) ------------------------------
+echo "==> terraform fmt -check"
+terraform fmt -check -recursive || die "files not formatted: run 'terraform fmt -recursive' and commit"
+
+echo "==> terraform validate"
+terraform validate
+
+# --- 5. Push -----------------------------------------------------------------
+echo "==> pushing $BRANCH"
+git push -u origin "$BRANCH"
+
+# --- 6. Find or create the PR ------------------------------------------------
+# Only reuse an OPEN PR; a merged/closed one from this branch doesn't count.
+PR_NUMBER=$(gh pr view "$BRANCH" --json number,state \
+    -q 'select(.state == "OPEN") | .number' 2>/dev/null || true)
+
+if [[ -z "$PR_NUMBER" ]]; then
+    echo "==> creating PR: $BRANCH -> $BASE"
+    PR_URL=$(gh pr create --base "$BASE" --head "$BRANCH" --fill)
+    PR_NUMBER="${PR_URL##*/}" # https://github.com/owner/repo/pull/7 -> 7
+else
+    echo "==> reusing open PR #$PR_NUMBER"
+fi
+
+echo "==> PR #$PR_NUMBER: $(gh pr view "$PR_NUMBER" --json url -q .url)"
+
+# --- 7. Run the plan pipeline locally ----------------------------------------
+if [[ -n "${SKIP_PLAN:-}" ]]; then
+    echo "==> SKIP_PLAN set: not running act"
+    exit 0
+fi
+
+echo "==> running $WORKFLOW with act (plan for PR #$PR_NUMBER)"
+act workflow_dispatch \
+    -W "$WORKFLOW" \
+    --input action=plan \
+    --input pr_number="$PR_NUMBER" \
+    -s GITHUB_TOKEN="$(gh auth token)"

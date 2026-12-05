@@ -35,12 +35,12 @@ provider "aws" {
   skip_requesting_account_id  = true
 
   endpoints {
-    s3          = "http://localhost:4566"
-    sts         = "http://localhost:4566"
-    ec2         = "http://localhost:4566"
-    elb         = "http://localhost:4566"
-    autoscaling = "http://localhost:4566"
-    rds         = "http://localhost:4566"
+    s3          = var.aws_endpoint
+    sts         = var.aws_endpoint
+    ec2         = var.aws_endpoint
+    elb         = var.aws_endpoint
+    autoscaling = var.aws_endpoint
+    rds         = var.aws_endpoint
   }
 
   default_tags {
