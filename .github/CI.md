@@ -1,0 +1,285 @@
+# CI/CD for terraform-floci
+
+How this repo's Terraform pipeline works today, how to use it, and what comes next.
+
+The pipeline is GitHub Actions, but it **runs on this laptop with [`act`](https://github.com/nektos/act)**:
+the infrastructure lives in [Floci](https://github.com/floci-io/floci) on `localhost:4566`, which
+GitHub's cloud runners can't reach. GitHub still hosts the code, the pull requests, the plan
+comments and the labels.
+
+## Status
+
+| Stage | Question it answers | Tool | Status |
+|---|---|---|---|
+| Format | Is the code formatted? | `terraform fmt` | ✅ Done |
+| Validate | Is it valid Terraform? | `terraform validate` | ✅ Done |
+| Lint | Correct beyond syntax (unused code, version pins, invalid AWS values)? | TFLint + `terraform` and `aws` rulesets | ✅ Done |
+| Plan on PR | What will change in each environment? | `terraform plan` + tfcmt (PR comment and labels) | ✅ Done |
+| Apply after merge | Deploy the merged code, report on the PR | `terraform apply` + tfcmt | 🟡 Built, first real run pending |
+| Security scan | Is anything insecure? | Trivy | ⏭️ Next |
+| Cost on every PR | How much will this change cost per month? | Infracost | 📋 Planned |
+| Nightly drift detection | Did anything change outside Terraform? | `terraform plan -refresh-only` + GitHub issue | 📋 Planned |
+
+More ideas, in priority order: [Suggested additions](#suggested-additions).
+
+## How it flows
+
+```
+1. OPEN / UPDATE A PR                     (you run .github/scripts/pr.sh)
+   pr.sh   clean tree? → fmt → validate → tflint → git push → open/reuse PR #N
+           └─► act workflow_dispatch --input action=plan --input pr_number=N
+                 │   Docker containers
+                 ├─ checks            fmt → init → validate → tflint   (next: trivy, gitleaks)
+                 ├─ plan (staging)    tfcmt plan  ─► comment + label on PR #N   (next: infracost)
+                 └─ plan (production) tfcmt plan  ─► comment + label on PR #N
+
+2. REVIEW AND MERGE                       (on GitHub)
+
+3. APPLY                                  (you run .github/scripts/apply.sh, on 3-tier-architecture)
+   apply.sh staging     pulled? → plan → type "staging" → act apply  ─► "Apply Result (staging)" on PR #N
+   apply.sh production  staging has this commit? → plan → type "production" → act apply ─► "Apply Result (production)" on PR #N
+   each successful apply moves the git tag applied/<env> to that commit (visible under Tags on GitHub)
+
+4. EVERY NIGHT (planned)                  (launchd on the Mac)
+   act ... drift.yaml  ─► GitHub issue "Drift detected: <env>", closed again when clean
+```
+
+## Using it
+
+### Prerequisites
+
+| Tool | Install | Used for |
+|---|---|---|
+| Docker Desktop | docker.com | `act` runs every job in a container; Floci runs in Docker too |
+| act | `brew install act` | runs the workflow locally |
+| gh | `brew install gh`, then `gh auth login` | push, PRs; its token lets the pipeline comment |
+| terraform | `brew install terraform` | local checks in `pr.sh` |
+| tflint (optional) | `brew install tflint` | local lint in `pr.sh` (the pipeline runs it anyway) |
+
+Floci must be running and reachable on `localhost:4566` (see [README](../README.md#getting-started)).
+
+### Open or update a pull request
+
+```bash
+git checkout -b feature/<something>       # never work on 3-tier-architecture or master directly
+# ...edit, commit...
+.github/scripts/pr.sh                     # checks, push, PR, pipeline, plan comments
+```
+
+Run it again after every new commit: it reuses the open PR and **updates** the same plan comments.
+`SKIP_PLAN=1 .github/scripts/pr.sh` pushes and opens the PR without running the pipeline.
+
+### Apply after merging
+
+```bash
+git checkout 3-tier-architecture && git pull
+.github/scripts/apply.sh staging       # check staging, then:
+.github/scripts/apply.sh production
+```
+
+`apply.sh`:
+
+1. refuses unless you're on `3-tier-architecture`, with no uncommitted changes, and exactly
+   in sync with GitHub (catches a forgotten `git pull`)
+2. **production only:** refuses unless staging already runs this exact commit
+   (the `applied/staging` tag points to it)
+3. shows `terraform plan` for that environment, and stops if there's nothing to change
+4. asks you to **type the environment name** to confirm
+5. runs the pipeline's apply job with `act`
+6. moves the tag `applied/<env>` to this commit and pushes it: GitHub's **Tags** page shows
+   which commit each environment runs
+
+The apply job itself also refuses any branch other than `3-tier-architecture`.
+
+#### The same ideas on a real cloud pipeline
+
+| Here (`apply.sh`, local) | On GitHub's cloud runners |
+|---|---|
+| You run it after merging | `on: push: branches: [main]` starts it on merge |
+| On the branch and in sync with GitHub | The runner checks out exactly the merged commit |
+| You type the environment name | A GitHub **Environment** with *required reviewers*: the job pauses until someone clicks **Approve** |
+| Staging before production (`applied/staging` tag) | `apply-production` has `needs: apply-staging` in the same run, so it's the same commit |
+| `applied/<env>` tag | **Deployments**: every job with `environment:` is recorded with its commit and time |
+| Your `gh` token | OIDC: only the `production` environment can get production credentials |
+
+### Run parts by hand (no push, no comments)
+
+```bash
+act -l                                                                 # list jobs
+act workflow_dispatch -W .github/workflows/terraform.yaml -j checks --input action=plan
+act workflow_dispatch -W .github/workflows/terraform.yaml --input action=plan   # plans; comment printed, not posted
+```
+
+## Files
+
+| File | Role | Started by |
+|---|---|---|
+| [`.github/scripts/pr.sh`](scripts/pr.sh) | Launcher on your Mac: guards, local checks, push, PR, starts `act` | You |
+| [`.github/scripts/apply.sh`](scripts/apply.sh) | After merging: guards, shows the plan, asks you to confirm, starts the apply job | You |
+| [`.github/workflows/terraform.yaml`](workflows/terraform.yaml) | The pipeline: `checks`, `plan` (per environment), `apply` | `act` |
+| [`.github/actions/setup-tfcmt/action.yml`](actions/setup-tfcmt/action.yml) | Reusable step: downloads tfcmt, verifies its SHA-256, adds it to PATH | `plan` and `apply` jobs |
+| [`.tflint.hcl`](../.tflint.hcl) | TFLint rules and pinned plugin versions | `checks` job and `pr.sh` |
+| [`.actrc`](../.actrc) | Default `act` flags: runner image, `linux/amd64` | `act` |
+
+## The stages in detail
+
+### `checks`: every run
+
+`fmt -check` → `init -backend=false` → `validate` → `tflint --init` → `tflint --recursive`.
+No state access, so it's fast. `plan` and `apply` wait for it (`needs: checks`), so a lint
+error stops everything.
+
+### `plan`: when `action=plan`
+
+Runs once per environment (matrix: `staging`, `production`) in separate containers.
+`tfcmt ... plan -patch -- terraform plan` posts one comment per environment:
+
+- resources grouped as Create / Update / Delete / Replace
+- a ⚠️ warning when anything is destroyed
+- the full plan, collapsed
+- drift ("changed outside of Terraform"), collapsed
+
+It also sets a label per environment: `<env>/add-or-update` (blue), `<env>/destroy` (red),
+`<env>/no-changes` (green). Re-runs update the same comment.
+
+### `apply`: when `action=apply`
+
+Branch guard → init → workspace → `terraform plan -out=tfplan` → `tfcmt apply -- terraform apply tfplan`.
+tfcmt finds the merged PR from the commit and posts "Apply Result (<env>)" on it.
+
+### Design decisions
+
+| Decision | Why |
+|---|---|
+| Only `workflow_dispatch`, no `pull_request` trigger | GitHub would also run it in the cloud and fail (no Floci there) |
+| Push and PR in `pr.sh`, not in the workflow | Containers don't have your git and gh logins |
+| `host.docker.internal:4566` in the pipeline | Inside a container, `localhost` is the container itself |
+| Workspace and tfvars both come from one value | A staging workspace can never run with production values |
+| All tool versions pinned | A tool release can't silently change the pipeline |
+
+### Version pins
+
+| What | Version | Change it in |
+|---|---|---|
+| Terraform | 1.14.3 | `TF_VERSION` in the workflow (keep in step with your local version) |
+| AWS provider | ~> 6.0 (exact version in the lock file) | `provider.tf`, `.terraform.lock.hcl` |
+| tfcmt | 4.14.21 | `TFCMT_VERSION` in the workflow |
+| TFLint | v0.66.0 | `TFLINT_VERSION` in the workflow |
+| TFLint rulesets | terraform 0.17.0, aws 0.50.0 | `.tflint.hcl` |
+| act runner image | `catthehacker/ubuntu:act-latest` | `.actrc` |
+
+---
+
+## Roadmap
+
+### 1. Security scanning with Trivy (next)
+
+**Goal:** fail the PR when the code has a HIGH or CRITICAL misconfiguration, such as an open
+security group, an unencrypted RDS instance, or a public S3 bucket.
+
+- **Tool:** [Trivy](https://github.com/aquasecurity/trivy) `trivy config` (tfsec is now part of Trivy).
+- **Where:** a new step in `checks`, after TFLint.
+- **How:**
+  - `trivy config --severity HIGH,CRITICAL --exit-code 1 .` fails the job
+  - a second run with all severities prints the full report without failing
+  - pin the Trivy version, like every other tool
+- **Exceptions:** never silent. An inline `#trivy:ignore:<ID>` comment, or an entry in
+  `.trivyignore`, always with a reason. Exceptions are reviewed like code.
+- **Known finding today:** `AWS-0178` (MEDIUM): the VPC has no flow logs. Decide: add
+  `aws_flow_log`, or skip it with a reason.
+- **Optional:**
+  - upload the results as SARIF to GitHub's **Security → Code scanning** tab (free for public
+    repos), so findings show on the PR's code
+  - run Checkov next to Trivy and compare
+- **Also add:** `gitleaks` for secrets scanning (access keys or passwords committed by mistake).
+
+**Done when:** a PR with an insecure change gets a failed `checks` job explaining why.
+
+### 2. Cost estimate on every PR with Infracost
+
+**Goal:** each PR shows how much the change adds or removes per month, per environment.
+
+- **Tool:** [Infracost](https://github.com/infracost/infracost). It reads the Terraform plan JSON
+  and prices it with **real AWS list prices** (Floci itself is free, but the estimate shows what
+  this would cost on AWS).
+- **Setup:** a free API key (`infracost auth login`), passed to `act` as a secret:
+  `-s INFRACOST_API_KEY=...`. Never commit it.
+- **Where:** in the `plan` job, after tfcmt:
+  1. `terraform show -json tfplan > plan.json`
+  2. `infracost breakdown --path plan.json --format json --out-file infracost.json`
+  3. `infracost comment github --path infracost.json --pull-request $PR_NUMBER --behavior update`
+     (one comment per environment, updated on re-runs)
+- **Better:** compare against the base branch (`infracost diff`), so the comment shows the
+  *change* ("+$X/month") and not only the total.
+- **What you'll see:** the VPC and subnets are free; the NAT Gateway has an hourly charge plus
+  data processing, so it shows up as the first real cost.
+
+**Done when:** every plan run leaves a cost comment next to the plan comment.
+
+### 3. Nightly drift detection
+
+**Goal:** find out every morning whether anything changed outside Terraform, for example
+someone editing a resource by hand. Also catch merged changes that were never applied.
+
+- **New workflow:** `.github/workflows/drift.yaml`, a job per environment:
+  - `terraform plan -refresh-only -detailed-exitcode` for **drift** (exit code `0` = clean,
+    `2` = drifted, `1` = error)
+  - `terraform plan -detailed-exitcode` for **pending changes** (merged but not applied)
+- **Reporting:** open or update a GitHub issue "Drift detected: `<env>`" with the
+  `drift` label and the plan summary (with `gh issue create` / `gh issue edit`). Close it
+  automatically when the next run is clean.
+- **Scheduling, the local twist:** don't use `on: schedule` in the workflow. GitHub would also
+  run it in the cloud, fail every night (no Floci), and email you. Instead, schedule it **on the
+  Mac** with `launchd` (macOS's cron), e.g. at 02:00:
+  `act workflow_dispatch -W .github/workflows/drift.yaml -s GITHUB_TOKEN=...`.
+  The Mac must be on and Docker running.
+- **Test it:** cause drift by hand, then run the job:
+  ```bash
+  aws --endpoint-url http://localhost:4566 ec2 create-tags \
+    --resources <vpc-id> --tags Key=EditedBy,Value=hand
+  ```
+
+**Done when:** a hand-made change produces a drift issue the next morning, and the issue closes
+after the drift is fixed.
+
+---
+
+## Suggested additions
+
+In the order I'd do them, after the three above:
+
+| # | Addition | Why | Effort |
+|---|---|---|---|
+| 1 | ✅ **`apply.sh` with a confirmation step** | Done. Shows the plan and asks you to type the environment name before applying. The pipeline still re-plans right before applying; the shown plan is of the same commit and state, seconds earlier. | Small |
+| 2 | ✅ **Promotion: production only after staging** | Done. Every apply moves the `applied/<env>` tag; production is refused unless `applied/staging` is the same commit. | Small |
+| 3 | **Pipeline status on the PR** | The workflow runs locally, so the PR shows no ✅/❌. Post commit statuses from the pipeline (`gh api repos/{owner}/{repo}/statuses/<sha>`, e.g. `terraform/checks`). Then branch protection can **require** them before merging. | Small |
+| 4 | **pre-commit hooks** ([pre-commit-terraform](https://github.com/antonbabenko/pre-commit-terraform)) | fmt, validate, tflint, trivy and gitleaks on every `git commit`, before anything is pushed | Small |
+| 5 | **Renovate or Dependabot** | Automatic PRs when Terraform, the AWS provider, the TFLint rulesets, tfcmt or the actions have new versions. They run on GitHub and don't need Floci. | Small |
+| 6 | **Pin actions to commit SHAs** | `uses: actions/checkout@<sha>` instead of `@v4`. A moved tag can't swap in malicious code (this happened to `tj-actions/changed-files` in 2025). Renovate keeps the SHAs updated. | Small |
+| 7 | **Policy as code** with OPA / Conftest | Company rules checked on the plan JSON. Examples: every resource has `Project` and `Environment` tags; no `0.0.0.0/0` ingress except port 443 on the ALB; production only in approved regions. | Medium |
+| 8 | **`terraform test`** for the VPC module | Builds the module in Floci, checks subnet count, CIDRs and tags, then destroys it. Runs in `checks`. | Medium |
+| 9 | **terraform-docs** | Generates each module's README (inputs and outputs) and fails CI if it's out of date | Small |
+| 10 | **Adjust for Terragrunt** | When environments move to `live/<env>/<component>`, the plan matrix becomes one job per folder (or `terragrunt run --all plan`), and tfcmt's `target` becomes the folder name | Medium |
+
+### Things to keep as they are
+
+- **No self-hosted GitHub runner.** This repo is public: anyone's pull request from a fork
+  could run code on your Mac.
+- **No `pull_request` or `schedule` triggers** while the infrastructure is local.
+- **The token** is your `gh` login token. In a company it would be a bot or GitHub App token
+  with only the permissions listed in the workflow.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `dial tcp ... localhost:4566: connection refused` inside the pipeline | Using `localhost` in a container | The pipeline must use `host.docker.internal` (set in the workflow's `env`) |
+| `requested bucket from "us-east-1", actual location "ap-south-1"` | Backend region doesn't match the bucket | Backend `region` must be the bucket's real region (`ap-south-1`) |
+| First `act` run asks which image to use | No `.actrc` | `.actrc` sets `catthehacker/ubuntu:act-latest` |
+| An action fails with an architecture error on Apple Silicon | arm64 vs amd64 | `.actrc` has `--container-architecture linux/amd64` |
+| `tflint --init` fails with a rate-limit error | Unauthenticated GitHub downloads | Pass `-s GITHUB_TOKEN="$(gh auth token)"` to `act` |
+| tfcmt posts "It failed to parse the result" | Terraform's output format changed | Upgrade `TFCMT_VERSION`; the plan itself is fine |
+| `pr.sh`: "uncommitted changes" | Intentional guard | Commit or stash first |
+| Apply job: "apply only runs on 3-tier-architecture" | Intentional guard | Merge, then `git checkout 3-tier-architecture && git pull` |
