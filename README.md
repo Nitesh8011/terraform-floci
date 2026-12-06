@@ -50,6 +50,9 @@ flowchart TB
 - [ ] Data tier: RDS
 - [ ] Move environments to Terragrunt (`live/<env>/<component>`)
 - [x] CI pipeline (GitHub Actions run locally with `act`): fmt, validate, TFLint, plan comments on PRs (tfcmt)
+- [x] CI: pass/fail statuses on PRs, required by a ruleset before merging
+- [x] pre-commit hooks: fmt, validate, TFLint, secrets (gitleaks) on every commit
+- [x] CD: `apply.sh` shows the plan, asks for confirmation, and only promotes to production what staging already runs
 - [ ] CI: security scanning (Trivy), cost on every PR (Infracost), nightly drift detection
 
 CI/CD details, usage and roadmap: **[.github/CI.md](.github/CI.md)**.
@@ -64,10 +67,19 @@ CI/CD details, usage and roadmap: **[.github/CI.md](.github/CI.md)**.
 ├── staging.tfvars       # values for the staging environment
 ├── production.tfvars    # values for the production environment
 ├── modules/
-│   └── vpc/             # VPC, subnets, NAT gateway
-├── .github/             # CI: workflow, setup-tfcmt action, pr.sh
-│   └── CI.md            # how the CI/CD pipeline works
+│   └── vpc/             # VPC, subnets, NAT gateway (+ versions.tf: required versions)
+├── .github/
+│   ├── CI.md            # how the CI/CD pipeline works
+│   ├── workflows/
+│   │   └── terraform.yaml   # the pipeline: checks, plan, apply
+│   ├── actions/
+│   │   ├── setup-tfcmt/     # installs tfcmt (plan/apply PR comments)
+│   │   └── commit-status/   # reports pass/fail to the PR
+│   └── scripts/
+│       ├── pr.sh            # push + open PR + run the plan pipeline
+│       └── apply.sh         # after merge: plan, confirm, apply one environment
 ├── .tflint.hcl          # TFLint rules
+├── .pre-commit-config.yaml  # checks on every git commit
 └── .actrc               # default flags for act
 ```
 
@@ -124,6 +136,11 @@ terraform apply tfplan
 
 For production, use the `production` workspace with `production.tfvars`.
 **Always pair the workspace with its matching tfvars file.**
+
+This manual flow is for first-time setup and experiments. Day-to-day changes go through the
+pipeline instead: `.github/scripts/pr.sh` on a feature branch, review the plan comments, merge,
+then `.github/scripts/apply.sh staging` and `.github/scripts/apply.sh production`.
+See [.github/CI.md](.github/CI.md).
 
 ### 4. Clean up
 

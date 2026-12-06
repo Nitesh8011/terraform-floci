@@ -26,6 +26,10 @@ More ideas, in priority order: [Suggested additions](#suggested-additions).
 ## How it flows
 
 ```
+0. EVERY COMMIT                           (git runs the pre-commit hooks)
+   whitespace, YAML, large files, private keys, no commits to protected branches,
+   terraform fmt → validate → tflint, gitleaks (secrets)
+
 1. OPEN / UPDATE A PR                     (you run .github/scripts/pr.sh)
    pr.sh   clean tree? → fmt → validate → tflint → git push → open/reuse PR #N
            └─► act workflow_dispatch --input action=plan --input pr_number=N
@@ -56,7 +60,8 @@ More ideas, in priority order: [Suggested additions](#suggested-additions).
 | act | `brew install act` | runs the workflow locally |
 | gh | `brew install gh`, then `gh auth login` | push, PRs; its token lets the pipeline comment |
 | terraform | `brew install terraform` | local checks in `pr.sh` |
-| tflint (optional) | `brew install tflint` | local lint in `pr.sh` (the pipeline runs it anyway) |
+| tflint | `brew install tflint` | local lint in `pr.sh` and the pre-commit hooks (the pipeline runs it anyway) |
+| pre-commit, gitleaks | `brew install pre-commit gitleaks`, then `pre-commit install` once per clone | checks on every `git commit` (see [pre-commit hooks](#pre-commit-hooks)) |
 
 Floci must be running and reachable on `localhost:4566` (see [README](../README.md#getting-started)).
 
@@ -121,10 +126,37 @@ act workflow_dispatch -W .github/workflows/terraform.yaml --input action=plan   
 | [`.github/workflows/terraform.yaml`](workflows/terraform.yaml) | The pipeline: `checks`, `plan` (per environment), `apply` | `act` |
 | [`.github/actions/setup-tfcmt/action.yml`](actions/setup-tfcmt/action.yml) | Reusable step: downloads tfcmt, verifies its SHA-256, adds it to PATH | `plan` and `apply` jobs |
 | [`.github/actions/commit-status/action.yml`](actions/commit-status/action.yml) | Reusable step: posts a commit status (pending / success / failure) to GitHub | every job, at its start and end |
-| [`.tflint.hcl`](../.tflint.hcl) | TFLint rules and pinned plugin versions | `checks` job and `pr.sh` |
+| [`.tflint.hcl`](../.tflint.hcl) | TFLint rules and pinned plugin versions | `checks` job, `pr.sh`, pre-commit |
+| [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) | Hooks that run on every `git commit` | git (after `pre-commit install`) |
 | [`.actrc`](../.actrc) | Default `act` flags: runner image, `linux/amd64` | `act` |
 
 ## The stages in detail
+
+### pre-commit hooks
+
+The fastest feedback: checks on your staged files **at every `git commit`**, before anything is
+pushed. A failing hook stops the commit. Hooks that fix files (`terraform_fmt`, whitespace,
+final newline) change them; `git add` the fixes and commit again.
+
+| Hook | Catches |
+|---|---|
+| `trailing-whitespace`, `end-of-file-fixer` | Messy diffs |
+| `check-yaml` | A broken workflow or action file |
+| `check-merge-conflict` | Leftover `<<<<<<<` markers |
+| `check-added-large-files` | A state file or Floci data committed by mistake |
+| `detect-private-key` | SSH/TLS private keys |
+| `no-commit-to-branch` | Commits on `master` / `3-tier-architecture` (use a feature branch) |
+| `terraform_fmt`, `terraform_validate`, `terraform_tflint` | Same as the pipeline's `checks` job |
+| `gitleaks` | Access keys, tokens, passwords (output is redacted) |
+
+```bash
+pre-commit run --all-files     # whole repo
+pre-commit autoupdate          # bump the pinned rev: versions
+git commit --no-verify         # skip the hooks (emergencies only; CI still checks)
+```
+
+Hooks are only a convenience: they run on your machine and can be skipped, so the pipeline
+keeps running the same checks.
 
 ### `checks`: every run
 
@@ -170,12 +202,67 @@ unpushed commit, the step only warns and never fails the job.
 
 If an `act` run is killed halfway, its status stays `pending` until the next run.
 
-#### Require them before merging (branch protection)
+#### Require them before merging (ruleset)
 
 Once the contexts have been reported at least once, GitHub can **require** them on
-`3-tier-architecture`: *Settings → Branches → Add branch protection rule* (or *Rules → Rulesets*),
-then *Require status checks to pass* and pick the three contexts above. With
-*Do not allow bypassing* (`enforce_admins`), even you can't merge a red PR.
+`3-tier-architecture`. The names must match exactly:
+
+```
+terraform/checks
+terraform/plan (staging)
+terraform/plan (production)
+```
+
+(Not `terraform/apply (...)`: apply only runs after merging, so a PR never has it.)
+
+*Settings → Rules → Rulesets → New branch ruleset*:
+
+| Field | Value |
+|---|---|
+| Enforcement status | Active |
+| Bypass list | Empty, so even the repo owner can't merge a red PR |
+| Target branches | Include by pattern: `3-tier-architecture` |
+| Rule | *Require status checks to pass*, then add the three names above |
+
+> ⚠️ Set each check's source to **Any source**. The statuses are posted with your `gh` token,
+> not by GitHub Actions. A check locked to "GitHub Actions" never arrives, and the PR stays
+> blocked forever.
+
+Optional: *Require branches to be up to date before merging*, which is stricter: when the base
+branch moves ahead, update the branch and run `pr.sh` again.
+
+Same ruleset from the terminal (no `integration_id` = any source):
+
+```bash
+gh api -X POST repos/{owner}/{repo}/rulesets --input - <<'JSON'
+{
+  "name": "terraform pipeline must pass",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["refs/heads/3-tier-architecture"], "exclude": [] } },
+  "rules": [{
+    "type": "required_status_checks",
+    "parameters": {
+      "strict_required_status_checks_policy": false,
+      "required_status_checks": [
+        { "context": "terraform/checks" },
+        { "context": "terraform/plan (staging)" },
+        { "context": "terraform/plan (production)" }
+      ]
+    }
+  }]
+}
+JSON
+```
+
+What changes once it's active:
+
+- The merge button stays disabled until all three are ✅ **on the PR's latest commit**: run
+  `pr.sh` after every push.
+- Direct pushes to `3-tier-architecture` are blocked: every change goes through a PR.
+- `apply.sh` still works: it only pushes `applied/*` tags, which a branch ruleset doesn't cover.
+- Test it: `SKIP_PLAN=1 .github/scripts/pr.sh` pushes without running the pipeline; the PR shows
+  "3 expected checks" and can't be merged.
 
 ### Design decisions
 
@@ -282,8 +369,8 @@ In the order I'd do them, after the three above:
 |---|---|---|---|
 | 1 | ✅ **`apply.sh` with a confirmation step** | Done. Shows the plan and asks you to type the environment name before applying. The pipeline still re-plans right before applying; the shown plan is of the same commit and state, seconds earlier. | Small |
 | 2 | ✅ **Promotion: production only after staging** | Done. Every apply moves the `applied/<env>` tag; production is refused unless `applied/staging` is the same commit. | Small |
-| 3 | ✅ **Pipeline status on the PR** | Done: every job posts `terraform/...` commit statuses. Turning on branch protection to require them is a repo setting, see [Status on the PR](#status-on-the-pr). | Small |
-| 4 | **pre-commit hooks** ([pre-commit-terraform](https://github.com/antonbabenko/pre-commit-terraform)) | fmt, validate, tflint, trivy and gitleaks on every `git commit`, before anything is pushed | Small |
+| 3 | ✅ **Pipeline status on the PR** | Done: every job posts `terraform/...` commit statuses. Requiring them with a ruleset is a repo setting, see [Require them before merging](#require-them-before-merging-ruleset). | Small |
+| 4 | ✅ **pre-commit hooks** ([pre-commit-terraform](https://github.com/antonbabenko/pre-commit-terraform)) | Done: hygiene, fmt, validate, tflint and gitleaks on every `git commit`. Add `terraform_trivy` with the Trivy roadmap item. | Small |
 | 5 | **Renovate or Dependabot** | Automatic PRs when Terraform, the AWS provider, the TFLint rulesets, tfcmt or the actions have new versions. They run on GitHub and don't need Floci. | Small |
 | 6 | **Pin actions to commit SHAs** | `uses: actions/checkout@<sha>` instead of `@v4`. A moved tag can't swap in malicious code (this happened to `tj-actions/changed-files` in 2025). Renovate keeps the SHAs updated. | Small |
 | 7 | **Policy as code** with OPA / Conftest | Company rules checked on the plan JSON. Examples: every resource has `Project` and `Environment` tags; no `0.0.0.0/0` ingress except port 443 on the ALB; production only in approved regions. | Medium |
