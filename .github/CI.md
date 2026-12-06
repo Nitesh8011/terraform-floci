@@ -16,6 +16,7 @@ comments and the labels.
 | Lint | Correct beyond syntax (unused code, version pins, invalid AWS values)? | TFLint + `terraform` and `aws` rulesets | ✅ Done |
 | Plan on PR | What will change in each environment? | `terraform plan` + tfcmt (PR comment and labels) | ✅ Done |
 | Apply after merge | Deploy the merged code, report on the PR | `terraform apply` + tfcmt | 🟡 Built, first real run pending |
+| Status on the PR | Did the local pipeline pass? (✅/❌ on the PR's commit) | GitHub commit status API | ✅ Done |
 | Security scan | Is anything insecure? | Trivy | ⏭️ Next |
 | Cost on every PR | How much will this change cost per month? | Infracost | 📋 Planned |
 | Nightly drift detection | Did anything change outside Terraform? | `terraform plan -refresh-only` + GitHub issue | 📋 Planned |
@@ -30,6 +31,7 @@ More ideas, in priority order: [Suggested additions](#suggested-additions).
            └─► act workflow_dispatch --input action=plan --input pr_number=N
                  │   Docker containers
                  ├─ checks            fmt → init → validate → tflint   (next: trivy, gitleaks)
+                 │                    every job also reports pending → success/failure on the commit
                  ├─ plan (staging)    tfcmt plan  ─► comment + label on PR #N   (next: infracost)
                  └─ plan (production) tfcmt plan  ─► comment + label on PR #N
 
@@ -118,6 +120,7 @@ act workflow_dispatch -W .github/workflows/terraform.yaml --input action=plan   
 | [`.github/scripts/apply.sh`](scripts/apply.sh) | After merging: guards, shows the plan, asks you to confirm, starts the apply job | You |
 | [`.github/workflows/terraform.yaml`](workflows/terraform.yaml) | The pipeline: `checks`, `plan` (per environment), `apply` | `act` |
 | [`.github/actions/setup-tfcmt/action.yml`](actions/setup-tfcmt/action.yml) | Reusable step: downloads tfcmt, verifies its SHA-256, adds it to PATH | `plan` and `apply` jobs |
+| [`.github/actions/commit-status/action.yml`](actions/commit-status/action.yml) | Reusable step: posts a commit status (pending / success / failure) to GitHub | every job, at its start and end |
 | [`.tflint.hcl`](../.tflint.hcl) | TFLint rules and pinned plugin versions | `checks` job and `pr.sh` |
 | [`.actrc`](../.actrc) | Default `act` flags: runner image, `linux/amd64` | `act` |
 
@@ -146,6 +149,33 @@ It also sets a label per environment: `<env>/add-or-update` (blue), `<env>/destr
 
 Branch guard → init → workspace → `terraform plan -out=tfplan` → `tfcmt apply -- terraform apply tfplan`.
 tfcmt finds the merged PR from the commit and posts "Apply Result (<env>)" on it.
+
+### Status on the PR
+
+GitHub only shows ✅/❌ for runs it does itself. This pipeline runs on the laptop, so each job
+reports its own result through the **commit status API**
+(`POST /repos/{owner}/{repo}/statuses/{sha}`), the same API Jenkins and other external CI
+systems use:
+
+| Context (name on the PR) | Posted by |
+|---|---|
+| `terraform/checks` | `checks` job |
+| `terraform/plan (staging)`, `terraform/plan (production)` | `plan` jobs |
+| `terraform/apply (<env>)` | `apply` job (on the merge commit, not on a PR) |
+
+Each job posts `pending` right after checkout, and its result (`${{ job.status }}`) in a final
+step with `if: always()`, so failures are reported too. Statuses go on `GITHUB_SHA`, the
+commit you ran, which must be pushed (`pr.sh` pushes first). Without a token, or for an
+unpushed commit, the step only warns and never fails the job.
+
+If an `act` run is killed halfway, its status stays `pending` until the next run.
+
+#### Require them before merging (branch protection)
+
+Once the contexts have been reported at least once, GitHub can **require** them on
+`3-tier-architecture`: *Settings → Branches → Add branch protection rule* (or *Rules → Rulesets*),
+then *Require status checks to pass* and pick the three contexts above. With
+*Do not allow bypassing* (`enforce_admins`), even you can't merge a red PR.
 
 ### Design decisions
 
@@ -252,7 +282,7 @@ In the order I'd do them, after the three above:
 |---|---|---|---|
 | 1 | ✅ **`apply.sh` with a confirmation step** | Done. Shows the plan and asks you to type the environment name before applying. The pipeline still re-plans right before applying; the shown plan is of the same commit and state, seconds earlier. | Small |
 | 2 | ✅ **Promotion: production only after staging** | Done. Every apply moves the `applied/<env>` tag; production is refused unless `applied/staging` is the same commit. | Small |
-| 3 | **Pipeline status on the PR** | The workflow runs locally, so the PR shows no ✅/❌. Post commit statuses from the pipeline (`gh api repos/{owner}/{repo}/statuses/<sha>`, e.g. `terraform/checks`). Then branch protection can **require** them before merging. | Small |
+| 3 | ✅ **Pipeline status on the PR** | Done: every job posts `terraform/...` commit statuses. Turning on branch protection to require them is a repo setting, see [Status on the PR](#status-on-the-pr). | Small |
 | 4 | **pre-commit hooks** ([pre-commit-terraform](https://github.com/antonbabenko/pre-commit-terraform)) | fmt, validate, tflint, trivy and gitleaks on every `git commit`, before anything is pushed | Small |
 | 5 | **Renovate or Dependabot** | Automatic PRs when Terraform, the AWS provider, the TFLint rulesets, tfcmt or the actions have new versions. They run on GitHub and don't need Floci. | Small |
 | 6 | **Pin actions to commit SHAs** | `uses: actions/checkout@<sha>` instead of `@v4`. A moved tag can't swap in malicious code (this happened to `tj-actions/changed-files` in 2025). Renovate keeps the SHAs updated. | Small |
