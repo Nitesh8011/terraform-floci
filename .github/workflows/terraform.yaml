@@ -38,6 +38,7 @@ permissions:
 env:
   TF_VERSION: 1.14.3 # keep in step with your local terraform
   TFCMT_VERSION: 4.14.21 # https://github.com/suzuki-shunsuke/tfcmt/releases
+  TFLINT_VERSION: v0.66.0 # https://github.com/terraform-linters/tflint/releases (plugins: .tflint.hcl)
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
   # Inside a container "localhost" is the container itself; Floci is on the host.
@@ -52,7 +53,7 @@ defaults:
 jobs:
   # ---------------------------------------------------------------------------
   checks:
-    name: fmt + validate
+    name: fmt + validate + tflint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -70,6 +71,22 @@ jobs:
 
       - name: terraform validate
         run: terraform validate
+
+      - uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      # Plugin versions are pinned in .tflint.hcl. The token only avoids GitHub's
+      # API rate limit when downloading them; it works without one too.
+      - name: tflint --init (download plugins)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: tflint --init --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl"
+
+      # --recursive lints every folder (root and modules/*). Absolute --config so
+      # every folder uses the root .tflint.hcl. Exits non-zero on any issue.
+      - name: tflint
+        run: tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
 
   # ---------------------------------------------------------------------------
   plan:
