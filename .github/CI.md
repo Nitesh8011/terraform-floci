@@ -17,7 +17,7 @@ comments and the labels.
 | Plan on PR | What will change in each environment? | `terraform plan` + tfcmt (PR comment and labels) | ✅ Done |
 | Apply after merge | Deploy the merged code, report on the PR | `terraform apply` + tfcmt | 🟡 Built, first real run pending |
 | Status on the PR | Did the local pipeline pass? (✅/❌ on the PR's commit) | GitHub commit status API | ✅ Done |
-| Security scan | Is anything insecure? | Trivy | ⏭️ Next |
+| Security scan | Is anything insecure? | Checkov (pre-commit + `security` job, required to merge) | ✅ Done, currently ❌ on 2 findings to fix |
 | Cost on every PR | How much will this change cost per month? | Infracost | 📋 Planned |
 | Nightly drift detection | Did anything change outside Terraform? | `terraform plan -refresh-only` + GitHub issue | 📋 Planned |
 
@@ -26,11 +26,16 @@ More ideas, in priority order: [Suggested additions](#suggested-additions).
 ## How it flows
 
 ```
+0. EVERY COMMIT                           (git runs the pre-commit hooks)
+   whitespace, YAML, large files, private keys, no commits to protected branches,
+   terraform fmt → validate → tflint, Checkov (security), gitleaks (secrets)
+
 1. OPEN / UPDATE A PR                     (you run .github/scripts/pr.sh)
    pr.sh   clean tree? → fmt → validate → tflint → git push → open/reuse PR #N
            └─► act workflow_dispatch --input action=plan --input pr_number=N
                  │   Docker containers
-                 ├─ checks            fmt → init → validate → tflint   (next: trivy, gitleaks)
+                 ├─ checks            fmt → init → validate → tflint
+                 ├─ security          Checkov  (in parallel with checks)
                  │                    every job also reports pending → success/failure on the commit
                  ├─ plan (staging)    tfcmt plan  ─► comment + label on PR #N   (next: infracost)
                  └─ plan (production) tfcmt plan  ─► comment + label on PR #N
@@ -56,7 +61,8 @@ More ideas, in priority order: [Suggested additions](#suggested-additions).
 | act | `brew install act` | runs the workflow locally |
 | gh | `brew install gh`, then `gh auth login` | push, PRs; its token lets the pipeline comment |
 | terraform | `brew install terraform` | local checks in `pr.sh` |
-| tflint (optional) | `brew install tflint` | local lint in `pr.sh` (the pipeline runs it anyway) |
+| tflint | `brew install tflint` | local lint in `pr.sh` and the pre-commit hooks (the pipeline runs it anyway) |
+| pre-commit, gitleaks | `brew install pre-commit gitleaks`, then `pre-commit install` once per clone | checks on every `git commit` (see [pre-commit hooks](#pre-commit-hooks)) |
 
 Floci must be running and reachable on `localhost:4566` (see [README](../README.md#getting-started)).
 
@@ -118,19 +124,77 @@ act workflow_dispatch -W .github/workflows/terraform.yaml --input action=plan   
 |---|---|---|
 | [`.github/scripts/pr.sh`](scripts/pr.sh) | Launcher on your Mac: guards, local checks, push, PR, starts `act` | You |
 | [`.github/scripts/apply.sh`](scripts/apply.sh) | After merging: guards, shows the plan, asks you to confirm, starts the apply job | You |
-| [`.github/workflows/terraform.yaml`](workflows/terraform.yaml) | The pipeline: `checks`, `plan` (per environment), `apply` | `act` |
+| [`.github/workflows/terraform.yaml`](workflows/terraform.yaml) | The pipeline: `checks`, `security`, `plan` (per environment), `apply` | `act` |
 | [`.github/actions/setup-tfcmt/action.yml`](actions/setup-tfcmt/action.yml) | Reusable step: downloads tfcmt, verifies its SHA-256, adds it to PATH | `plan` and `apply` jobs |
 | [`.github/actions/commit-status/action.yml`](actions/commit-status/action.yml) | Reusable step: posts a commit status (pending / success / failure) to GitHub | every job, at its start and end |
-| [`.tflint.hcl`](../.tflint.hcl) | TFLint rules and pinned plugin versions | `checks` job and `pr.sh` |
+| [`.tflint.hcl`](../.tflint.hcl) | TFLint rules and pinned plugin versions | `checks` job, `pr.sh`, pre-commit |
+| [`.checkov.yaml`](../.checkov.yaml) | Checkov settings (what to scan, output) | `security` job and pre-commit |
+| [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) | Hooks that run on every `git commit` | git (after `pre-commit install`) |
 | [`.actrc`](../.actrc) | Default `act` flags: runner image, `linux/amd64` | `act` |
 
 ## The stages in detail
+
+### pre-commit hooks
+
+The fastest feedback: checks on your staged files **at every `git commit`**, before anything is
+pushed. A failing hook stops the commit. Hooks that fix files (`terraform_fmt`, whitespace,
+final newline) change them; `git add` the fixes and commit again.
+
+| Hook | Catches |
+|---|---|
+| `trailing-whitespace`, `end-of-file-fixer` | Messy diffs |
+| `check-yaml` | A broken workflow or action file |
+| `check-merge-conflict` | Leftover `<<<<<<<` markers |
+| `check-added-large-files` | A state file or Floci data committed by mistake |
+| `detect-private-key` | SSH/TLS private keys |
+| `no-commit-to-branch` | Commits on `master` / `3-tier-architecture` (use a feature branch) |
+| `terraform_fmt`, `terraform_validate`, `terraform_tflint` | Same as the pipeline's `checks` job |
+| `checkov` | Security misconfigurations (runs the pinned Checkov Docker image when `.tf` files are staged) |
+| `gitleaks` | Access keys, tokens, passwords (output is redacted) |
+
+```bash
+pre-commit run --all-files     # whole repo
+pre-commit autoupdate          # bump the pinned rev: versions
+git commit --no-verify         # skip the hooks (emergencies only; CI still checks)
+```
+
+Hooks are only a convenience: they run on your machine and can be skipped, so the pipeline
+keeps running the same checks.
 
 ### `checks`: every run
 
 `fmt -check` → `init -backend=false` → `validate` → `tflint --init` → `tflint --recursive`.
 No state access, so it's fast. `plan` and `apply` wait for it (`needs: checks`), so a lint
 error stops everything.
+
+### `security`: every run
+
+Runs **in parallel with `checks`**: installs the pinned Checkov with `pipx`, then
+`checkov --config-file .checkov.yaml`. Any failed check fails the job, and its PR status
+`terraform/security` shows a summary such as
+`Checkov: 2 failed (CKV2_AWS_11, CKV2_AWS_12), 1 passed`. The details are in the `act` log,
+or run the same scan locally:
+
+```bash
+pre-commit run checkov --all-files
+# or: docker run --rm -v "$PWD:/src" -w /src bridgecrew/checkov:3.4.14 --config-file .checkov.yaml
+```
+
+`plan` doesn't wait for it (you still see the plan of an insecure change), but **`apply` does**
+(`needs: [checks, security]`), and the ruleset requires `terraform/security` before merging.
+
+**Fixing or skipping a finding:** fix the code, or, when it's a deliberate decision, skip it
+**on the resource, with a reason** (reviewed in the PR like any other change):
+
+```hcl
+resource "aws_vpc" "primary_vpc" {
+  #checkov:skip=CKV2_AWS_11:flow logs are added with the logging setup
+  ...
+```
+
+Free Checkov has **no severities** (those come from the paid Prisma Cloud), so every failed
+check counts. Avoid `skip-check` in `.checkov.yaml`: it hides a check everywhere, with no reason
+next to the code.
 
 ### `plan`: when `action=plan`
 
@@ -160,6 +224,7 @@ systems use:
 | Context (name on the PR) | Posted by |
 |---|---|
 | `terraform/checks` | `checks` job |
+| `terraform/security` | `security` job (Checkov) |
 | `terraform/plan (staging)`, `terraform/plan (production)` | `plan` jobs |
 | `terraform/apply (<env>)` | `apply` job (on the merge commit, not on a PR) |
 
@@ -170,12 +235,69 @@ unpushed commit, the step only warns and never fails the job.
 
 If an `act` run is killed halfway, its status stays `pending` until the next run.
 
-#### Require them before merging (branch protection)
+#### Require them before merging (ruleset)
 
 Once the contexts have been reported at least once, GitHub can **require** them on
-`3-tier-architecture`: *Settings → Branches → Add branch protection rule* (or *Rules → Rulesets*),
-then *Require status checks to pass* and pick the three contexts above. With
-*Do not allow bypassing* (`enforce_admins`), even you can't merge a red PR.
+`3-tier-architecture`. The names must match exactly:
+
+```
+terraform/checks
+terraform/security
+terraform/plan (staging)
+terraform/plan (production)
+```
+
+(Not `terraform/apply (...)`: apply only runs after merging, so a PR never has it.)
+
+*Settings → Rules → Rulesets → New branch ruleset*:
+
+| Field | Value |
+|---|---|
+| Enforcement status | Active |
+| Bypass list | Empty, so even the repo owner can't merge a red PR |
+| Target branches | Include by pattern: `3-tier-architecture` |
+| Rule | *Require status checks to pass*, then add the four names above |
+
+> ⚠️ Set each check's source to **Any source**. The statuses are posted with your `gh` token,
+> not by GitHub Actions. A check locked to "GitHub Actions" never arrives, and the PR stays
+> blocked forever.
+
+Optional: *Require branches to be up to date before merging*, which is stricter: when the base
+branch moves ahead, update the branch and run `pr.sh` again.
+
+Same ruleset from the terminal (no `integration_id` = any source):
+
+```bash
+gh api -X POST repos/{owner}/{repo}/rulesets --input - <<'JSON'
+{
+  "name": "terraform pipeline must pass",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["refs/heads/3-tier-architecture"], "exclude": [] } },
+  "rules": [{
+    "type": "required_status_checks",
+    "parameters": {
+      "strict_required_status_checks_policy": false,
+      "required_status_checks": [
+        { "context": "terraform/checks" },
+        { "context": "terraform/security" },
+        { "context": "terraform/plan (staging)" },
+        { "context": "terraform/plan (production)" }
+      ]
+    }
+  }]
+}
+JSON
+```
+
+What changes once it's active:
+
+- The merge button stays disabled until all four are ✅ **on the PR's latest commit**: run
+  `pr.sh` after every push.
+- Direct pushes to `3-tier-architecture` are blocked: every change goes through a PR.
+- `apply.sh` still works: it only pushes `applied/*` tags, which a branch ruleset doesn't cover.
+- Test it: `SKIP_PLAN=1 .github/scripts/pr.sh` pushes without running the pipeline; the PR shows
+  "4 expected checks" and can't be merged.
 
 ### Design decisions
 
@@ -196,34 +318,47 @@ then *Require status checks to pass* and pick the three contexts above. With
 | tfcmt | 4.14.21 | `TFCMT_VERSION` in the workflow |
 | TFLint | v0.66.0 | `TFLINT_VERSION` in the workflow |
 | TFLint rulesets | terraform 0.17.0, aws 0.50.0 | `.tflint.hcl` |
+| Checkov | 3.4.14 | `CHECKOV_VERSION` in the workflow **and** the image tag in `.pre-commit-config.yaml` |
+| pre-commit hooks | see each `rev:` | `.pre-commit-config.yaml` (`pre-commit autoupdate`) |
 | act runner image | `catthehacker/ubuntu:act-latest` | `.actrc` |
 
 ---
 
 ## Roadmap
 
-### 1. Security scanning with Trivy (next)
+### 1. Security scanning ✅ (Checkov)
 
-**Goal:** fail the PR when the code has a HIGH or CRITICAL misconfiguration, such as an open
-security group, an unencrypted RDS instance, or a public S3 bucket.
+**Done:** Checkov runs in pre-commit and as the pipeline's `security` job, and the ruleset
+requires `terraform/security`, so an insecure change can't be merged (see
+[`security`: every run](#security-every-run)).
 
-- **Tool:** [Trivy](https://github.com/aquasecurity/trivy) `trivy config` (tfsec is now part of Trivy).
-- **Where:** a new step in `checks`, after TFLint.
-- **How:**
-  - `trivy config --severity HIGH,CRITICAL --exit-code 1 .` fails the job
-  - a second run with all severities prints the full report without failing
-  - pin the Trivy version, like every other tool
-- **Exceptions:** never silent. An inline `#trivy:ignore:<ID>` comment, or an entry in
-  `.trivyignore`, always with a reason. Exceptions are reviewed like code.
-- **Known finding today:** `AWS-0178` (MEDIUM): the VPC has no flow logs. Decide: add
-  `aws_flow_log`, or skip it with a reason.
-- **Optional:**
-  - upload the results as SARIF to GitHub's **Security → Code scanning** tab (free for public
-    repos), so findings show on the PR's code
-  - run Checkov next to Trivy and compare
-- **Also add:** `gitleaks` for secrets scanning (access keys or passwords committed by mistake).
+**Why Checkov:** more Terraform policies than Trivy, **graph checks** (`CKV2_*`) that look at how
+resources connect ("is a flow log attached to this VPC?"), custom policies in plain YAML, and it
+also scans Kubernetes, Helm, Dockerfiles, CloudFormation and GitHub Actions files.
 
-**Done when:** a PR with an insecure change gets a failed `checks` job explaining why.
+**Open findings (to fix):**
+
+| Check | Resource | Fix |
+|---|---|---|
+| `CKV2_AWS_12` default security group doesn't restrict all traffic | `module.vpc_module.aws_vpc.primary_vpc` | `aws_default_security_group` for the VPC with no ingress/egress rules |
+| `CKV2_AWS_11` VPC flow logs not enabled | same | `aws_flow_log` to S3 or CloudWatch Logs (the destination gets scanned too) |
+
+**How organisations use Checkov, and what's next here:**
+
+| Practice | Status here |
+|---|---|
+| Pre-commit / IDE plugin for instant feedback | ✅ pre-commit hook |
+| Required PR check that blocks the merge | ✅ `terraform/security` in the ruleset |
+| Never apply code that fails the scan | ✅ `apply` needs `security` |
+| Skips only inline, with a reason, reviewed in the PR | ✅ the rule (see above) |
+| Pinned version, upgraded deliberately | ✅ 3.4.14 |
+| **SARIF** upload to *Security → Code scanning* (findings shown on the PR's code, tracked over time) | Next (free for public repos) |
+| **Baseline** for existing code (`--create-baseline`): fail only on *new* findings while old ones are paid down | Not needed (findings are few) |
+| **Custom policies** (YAML) for company rules, e.g. "every resource has `Project` and `Environment` tags", in a shared policy repo used with `--external-checks-dir` | Later, with policy as code |
+| **Scan the plan JSON** too (`checkov -f plan.json`): sees final values after variables and modules | Later |
+| **Also scan the workflows** (`framework: github_actions`) | Later |
+| **Trivy for container images** (CVEs), next to Checkov for IaC | When the app tier has images |
+| Central dashboard (Prisma Cloud, paid) | Not for this project |
 
 ### 2. Cost estimate on every PR with Infracost
 
@@ -282,8 +417,8 @@ In the order I'd do them, after the three above:
 |---|---|---|---|
 | 1 | ✅ **`apply.sh` with a confirmation step** | Done. Shows the plan and asks you to type the environment name before applying. The pipeline still re-plans right before applying; the shown plan is of the same commit and state, seconds earlier. | Small |
 | 2 | ✅ **Promotion: production only after staging** | Done. Every apply moves the `applied/<env>` tag; production is refused unless `applied/staging` is the same commit. | Small |
-| 3 | ✅ **Pipeline status on the PR** | Done: every job posts `terraform/...` commit statuses. Turning on branch protection to require them is a repo setting, see [Status on the PR](#status-on-the-pr). | Small |
-| 4 | **pre-commit hooks** ([pre-commit-terraform](https://github.com/antonbabenko/pre-commit-terraform)) | fmt, validate, tflint, trivy and gitleaks on every `git commit`, before anything is pushed | Small |
+| 3 | ✅ **Pipeline status on the PR** | Done: every job posts `terraform/...` commit statuses. Requiring them with a ruleset is a repo setting, see [Require them before merging](#require-them-before-merging-ruleset). | Small |
+| 4 | ✅ **pre-commit hooks** ([pre-commit-terraform](https://github.com/antonbabenko/pre-commit-terraform)) | Done: hygiene, fmt, validate, tflint, Checkov and gitleaks on every `git commit`. | Small |
 | 5 | **Renovate or Dependabot** | Automatic PRs when Terraform, the AWS provider, the TFLint rulesets, tfcmt or the actions have new versions. They run on GitHub and don't need Floci. | Small |
 | 6 | **Pin actions to commit SHAs** | `uses: actions/checkout@<sha>` instead of `@v4`. A moved tag can't swap in malicious code (this happened to `tj-actions/changed-files` in 2025). Renovate keeps the SHAs updated. | Small |
 | 7 | **Policy as code** with OPA / Conftest | Company rules checked on the plan JSON. Examples: every resource has `Project` and `Environment` tags; no `0.0.0.0/0` ingress except port 443 on the ALB; production only in approved regions. | Medium |

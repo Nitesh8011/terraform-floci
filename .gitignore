@@ -2,8 +2,11 @@
 .terraform/
 *.tfstate
 *.tfstate.backup
+# lock files belong to the root config only; pre-commit's validate creates them in modules
+modules/**/.terraform.lock.hcl
 tfplan
 plan-comment.md
+checkov-results.json
 
 # Floci emulator data
 .floci-data/

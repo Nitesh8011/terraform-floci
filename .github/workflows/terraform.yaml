@@ -40,6 +40,7 @@ env:
   TF_VERSION: 1.14.3 # keep in step with your local terraform
   TFCMT_VERSION: 4.14.21 # https://github.com/suzuki-shunsuke/tfcmt/releases
   TFLINT_VERSION: v0.66.0 # https://github.com/terraform-linters/tflint/releases (plugins: .tflint.hcl)
+  CHECKOV_VERSION: 3.4.14 # https://github.com/bridgecrewio/checkov/releases (also in .pre-commit-config.yaml)
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
   # Inside a container "localhost" is the container itself; Floci is on the host.
@@ -107,6 +108,62 @@ jobs:
           context: terraform/checks
           state: ${{ job.status }}
           description: "fmt, validate, tflint: ${{ job.status }}"
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------------------------------------------------------------------------
+  # Security scan of the Terraform code. Its own job, so the PR gets its own
+  # status (terraform/security) that a ruleset can require before merging.
+  security:
+    name: security (checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: report status (pending)
+        uses: ./.github/actions/commit-status
+        with:
+          context: terraform/security
+          state: pending
+          description: "Checkov security scan running (local act run)"
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: install checkov
+        run: |
+          pipx install --quiet "checkov==$CHECKOV_VERSION"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # Settings in .checkov.yaml. Prints the findings and also writes JSON for the
+      # summary below. Any failed check fails the job (exit code 1).
+      - name: checkov
+        run: |
+          checkov --version
+          checkov --config-file .checkov.yaml \
+            -o cli -o json --output-file-path console,checkov-results.json
+
+      # "Checkov: 2 failed (CKV2_AWS_11, CKV2_AWS_12), 1 passed": shown on the PR status.
+      - name: summarize
+        id: summary
+        if: always()
+        run: |
+          f=checkov-results.json
+          if [[ -s "$f" ]]; then
+            failed=$(jq '.summary.failed // 0' "$f")
+            passed=$(jq '.summary.passed // 0' "$f")
+            ids=$(jq -r '[(.results.failed_checks // [])[].check_id] | unique | join(", ")' "$f")
+            text="Checkov: $failed failed${ids:+ ($ids)}, $passed passed"
+          else
+            text="Checkov did not finish, see the act log"
+          fi
+          echo "$text"
+          echo "text=$text" >> "$GITHUB_OUTPUT"
+
+      - name: report status (result)
+        if: always()
+        uses: ./.github/actions/commit-status
+        with:
+          context: terraform/security
+          state: ${{ job.status }}
+          description: ${{ steps.summary.outputs.text }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------------------
@@ -185,7 +242,7 @@ jobs:
   # ---------------------------------------------------------------------------
   apply:
     name: apply (${{ inputs.environment }})
-    needs: checks
+    needs: [checks, security] # never apply code that fails the security scan
     if: inputs.action == 'apply'
     runs-on: ubuntu-latest
     steps:

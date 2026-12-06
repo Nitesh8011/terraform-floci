@@ -1,0 +1,22 @@
+# Checkov settings, shared by the pre-commit hook and the pipeline's security job.
+# Docs: https://www.checkov.io/2.Basics/CLI%20Command%20Reference.html
+#
+# Run locally (Docker, same pinned version as CI):
+#   docker run --rm -v "$PWD:/src" -w /src bridgecrew/checkov:3.4.14 --config-file .checkov.yaml
+#
+# A failed check fails the scan. Fix it, or skip it ON THE RESOURCE with a reason:
+#   resource "aws_vpc" "primary_vpc" {
+#     #checkov:skip=CKV2_AWS_11:flow logs come with the logging setup (issue #N)
+#     ...
+# Avoid skip-check below: it hides a check everywhere, with no reason next to the code.
+
+directory:
+  - .
+framework:
+  - terraform
+skip-path:
+  - .floci-data # emulator data, not code
+  - .terraform
+compact: true # don't print the code block of each finding
+quiet: true # only print failed checks
+download-external-modules: false # only local modules (./modules/...) for now

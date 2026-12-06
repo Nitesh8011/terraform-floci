@@ -1,0 +1,57 @@
+# pre-commit: checks that run on your staged files at every `git commit`,
+# before anything reaches CI. A failing hook stops the commit; hooks that fix
+# files (fmt, whitespace) change them, then you `git add` and commit again.
+#
+# One-time setup on a machine:
+#   brew install pre-commit tflint gitleaks
+#   pre-commit install                 # adds .git/hooks/pre-commit
+#
+# Useful:
+#   pre-commit run --all-files         # run everything on the whole repo
+#   pre-commit run terraform_tflint    # run one hook
+#   pre-commit autoupdate              # bump the rev: versions below
+#   git commit --no-verify             # skip hooks (emergencies only; CI still checks)
+
+repos:
+  # General file hygiene
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml # workflow and action files must be valid YAML
+      - id: check-merge-conflict # leftover <<<<<<< markers
+      - id: check-added-large-files # e.g. a state file or Floci data by mistake
+      - id: detect-private-key
+      - id: no-commit-to-branch # work on feature branches; PRs go into these
+        args: [--branch, master, --branch, 3-tier-architecture]
+
+  # Terraform: the same checks as the pipeline's checks job
+  - repo: https://github.com/antonbabenko/pre-commit-terraform
+    rev: v1.109.6
+    hooks:
+      - id: terraform_fmt
+      - id: terraform_validate
+      - id: terraform_tflint
+        args:
+          # one shared config for every folder (same reason as in the pipeline)
+          - --args=--config=__GIT_WORKING_DIR__/.tflint.hcl
+
+  # Security: Checkov, from its pinned Docker image (same version as the pipeline's
+  # CHECKOV_VERSION; keep both in step). Settings: .checkov.yaml. Runs when .tf files
+  # are staged; a failed check stops the commit.
+  - repo: local
+    hooks:
+      - id: checkov
+        name: Checkov (security scan)
+        language: docker_image
+        entry: bridgecrew/checkov:3.4.14 --config-file .checkov.yaml
+        pass_filenames: false # scans the whole repo: graph checks need all resources
+        files: \.tf$
+
+  # Secrets: blocks a commit that contains an access key, token or password
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks-system # uses the brew-installed gitleaks
+        pass_filenames: false # gitleaks reads the staged changes itself
