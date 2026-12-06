@@ -28,3 +28,9 @@ variable "public_subnet_cidrs" {
 variable "availability_zone" {
   type = list(string)
 }
+
+variable "aws_endpoint" {
+  description = "Floci endpoint for the AWS provider: localhost on your Mac, host.docker.internal inside CI containers (set TF_VAR_aws_endpoint)"
+  type        = string
+  default     = "http://localhost:4566"
+}

@@ -3,6 +3,7 @@
 *.tfstate
 *.tfstate.backup
 tfplan
+plan-comment.md
 
 # Floci emulator data
 .floci-data/

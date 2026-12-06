@@ -1,0 +1,179 @@
+name: terraform
+
+# Runs LOCALLY with act: Floci only exists on this laptop, so GitHub's cloud
+# runners can't reach it. That's why the only trigger is workflow_dispatch.
+#
+#   plan  (started by .github/scripts/pr.sh; tfcmt posts the plan on the PR):
+#     act workflow_dispatch -W .github/workflows/terraform.yaml \
+#       --input action=plan --input pr_number=7 -s GITHUB_TOKEN="$(gh auth token)"
+#
+#   apply (after merging, from the base branch, one environment at a time;
+#          tfcmt posts the result on the merged PR):
+#     act workflow_dispatch -W .github/workflows/terraform.yaml \
+#       --input action=apply --input environment=staging -s GITHUB_TOKEN="$(gh auth token)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "plan (post to PR) or apply (one environment)"
+        type: choice
+        options: [plan, apply]
+        default: plan
+      pr_number:
+        description: "PR to post the plan on (plan only; empty = print to log only)"
+        type: string
+        required: false
+      environment:
+        description: "Environment to apply (apply only)"
+        type: choice
+        options: [staging, production]
+        default: staging
+
+permissions:
+  contents: read
+  pull-requests: write # tfcmt: post and update comments
+  issues: write # tfcmt: create labels like staging/add-or-update
+
+env:
+  TF_VERSION: 1.14.3 # keep in step with your local terraform
+  TFCMT_VERSION: 4.14.21 # https://github.com/suzuki-shunsuke/tfcmt/releases
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  # Inside a container "localhost" is the container itself; Floci is on the host.
+  FLOCI_ENDPOINT: http://host.docker.internal:4566
+  TF_VAR_aws_endpoint: http://host.docker.internal:4566
+  APPLY_BRANCH: 3-tier-architecture
+
+defaults:
+  run:
+    shell: bash # adds -o pipefail
+
+jobs:
+  # ---------------------------------------------------------------------------
+  checks:
+    name: fmt + validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform init (no backend)
+        run: terraform init -backend=false
+
+      - name: terraform validate
+        run: terraform validate
+
+  # ---------------------------------------------------------------------------
+  plan:
+    name: plan (${{ matrix.environment }})
+    needs: checks
+    if: inputs.action == 'plan'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # one environment failing shouldn't hide the other's plan
+      matrix:
+        environment: [staging, production]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: ./.github/actions/setup-tfcmt
+        with:
+          version: ${{ env.TFCMT_VERSION }}
+
+      - name: terraform init
+        run: terraform init -backend-config="endpoints={s3=\"$FLOCI_ENDPOINT\"}"
+
+      - name: select workspace
+        run: terraform workspace select -or-create=true "${{ matrix.environment }}"
+
+      # tfcmt runs `terraform plan`, prints its output, and posts a summary comment.
+      #   -var target:<env>  separate comment and labels per environment
+      #   -patch             update this environment's previous comment instead of adding one
+      #   -output <file>     no PR given: write the comment to a file instead of posting
+      #   -build-url <url>   act invents a run ID, so the default "CI link" would 404;
+      #                      link to the planned commit instead
+      - name: terraform plan (tfcmt)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          TARGET: ${{ matrix.environment }}
+        run: |
+          if [[ -n "$PR_NUMBER" ]]; then
+            where=(-pr "$PR_NUMBER")
+          else
+            where=(-output plan-comment.md)
+          fi
+
+          # workspace and tfvars both come from the matrix, so they can't mismatch
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          tfcmt "${where[@]}" -build-url "$commit_url" -var "target:$TARGET" plan -patch -- \
+            terraform plan -no-color -var-file="$TARGET.tfvars" -out=tfplan
+
+          if [[ -f plan-comment.md ]]; then
+            echo "----- comment that would be posted -----"
+            cat plan-comment.md
+          fi
+
+  # ---------------------------------------------------------------------------
+  apply:
+    name: apply (${{ inputs.environment }})
+    needs: checks
+    if: inputs.action == 'apply'
+    runs-on: ubuntu-latest
+    steps:
+      - name: only apply merged code
+        run: |
+          if [[ "${{ github.ref }}" != "refs/heads/$APPLY_BRANCH" ]]; then
+            echo "::error::apply only runs on $APPLY_BRANCH, you are on ${{ github.ref }}."
+            echo "Merge the PR first, then: git checkout $APPLY_BRANCH && git pull"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: ./.github/actions/setup-tfcmt
+        with:
+          version: ${{ env.TFCMT_VERSION }}
+
+      - name: terraform init
+        run: terraform init -backend-config="endpoints={s3=\"$FLOCI_ENDPOINT\"}"
+
+      - name: select workspace
+        run: terraform workspace select -or-create=true "${{ inputs.environment }}"
+
+      # Plan and apply in the same job so the applied plan is exactly the one printed here.
+      - name: terraform plan
+        run: terraform plan -no-color -var-file="${{ inputs.environment }}.tfvars" -out=tfplan
+
+      # tfcmt finds the merged PR from the commit and posts "Apply Result (<env>)" on it.
+      # Without a token it just applies.
+      - name: terraform apply (tfcmt)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ inputs.environment }}
+        run: |
+          if [[ -n "$GITHUB_TOKEN" ]]; then
+            commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+            tfcmt -build-url "$commit_url" -var "target:$TARGET" apply -- terraform apply -no-color tfplan
+          else
+            echo "::warning::no GITHUB_TOKEN: applying without posting the result"
+            terraform apply -no-color tfplan
+          fi
