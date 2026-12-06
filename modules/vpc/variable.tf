@@ -17,3 +17,8 @@ variable "azs" {
   type        = list(string)
   description = "Avability zone of subnets"
 }
+
+variable "flow_log_bucket_arn" {
+  type        = string
+  description = "ARN of the S3 bucket that receives this VPC's flow logs (created outside this module)"
+}
