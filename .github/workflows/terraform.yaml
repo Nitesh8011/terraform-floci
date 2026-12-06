@@ -100,12 +100,14 @@ jobs:
             -var-file="${{ matrix.environment }}.tfvars" \
             -out=tfplan 2>&1 | tee plan.log
 
-      - name: render plan
+      - name: plan as JSON
         if: steps.plan.outcome == 'success'
-        run: terraform show -no-color tfplan > plan.txt
+        run: terraform show -json tfplan > plan.json
 
-      - name: comment on PR
-        if: always() && inputs.pr_number != ''
+      # Short summary (what is created / changed / destroyed). Posted on the PR,
+      # or only printed to the log when no pr_number is given.
+      - name: summarize plan
+        if: always()
         uses: actions/github-script@v7
         env:
           ENVIRONMENT: ${{ matrix.environment }}
@@ -114,52 +116,8 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const fs = require('fs');
-            const env = process.env.ENVIRONMENT;
-            const ok = process.env.PLAN_OUTCOME === 'success';
-            // Hidden marker: lets a re-run find and UPDATE its own comment.
-            const marker = `<!-- terraform-plan:${env} -->`;
-
-            // Clean plan on success, full log (with the error) on failure.
-            let text = ['plan.txt', 'plan.log']
-              .filter(f => fs.existsSync(f))
-              .map(f => fs.readFileSync(f, 'utf8'))[0]
-              || 'No plan output: an earlier step failed. See the act log.';
-
-            // GitHub comments max out at 65536 chars; keep the end (it has the summary).
-            const MAX = 60000;
-            if (text.length > MAX) text = '...(truncated)\n' + text.slice(-MAX);
-
-            const summary = (text.match(/^(Plan: .*|No changes\..*)$/m) || ['Plan failed'])[0];
-
-            const body = [
-              marker,
-              `### ${ok ? '✅' : '❌'} Terraform plan: \`${env}\``,
-              `**${summary}**`,
-              '',
-              '<details><summary>Show plan</summary>',
-              '',
-              '```hcl',
-              text.trim(),
-              '```',
-              '</details>',
-              '',
-              `<sub>commit ${context.sha.slice(0, 7)} · run locally with act</sub>`,
-            ].join('\n');
-
-            const { owner, repo } = context.repo;
-            const issue_number = Number(process.env.PR_NUMBER);
-            const comments = await github.paginate(github.rest.issues.listComments,
-              { owner, repo, issue_number });
-            const existing = comments.find(c => c.body.includes(marker));
-
-            if (existing) {
-              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
-              core.info(`Updated comment ${existing.html_url}`);
-            } else {
-              const { data } = await github.rest.issues.createComment({ owner, repo, issue_number, body });
-              core.info(`Created comment ${data.html_url}`);
-            }
+            const run = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/plan-comment.js`);
+            await run({ github, context, core });
 
   # ---------------------------------------------------------------------------
   apply:
