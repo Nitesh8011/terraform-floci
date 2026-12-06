@@ -59,6 +59,15 @@ terraform fmt -check -recursive || die "files not formatted: run 'terraform fmt 
 echo "==> terraform validate"
 terraform validate
 
+# Optional locally (the pipeline always runs it): catches lint issues before pushing.
+if command -v tflint >/dev/null; then
+    echo "==> tflint"
+    tflint --init --recursive --config "$PWD/.tflint.hcl" >/dev/null
+    tflint --recursive --config "$PWD/.tflint.hcl" --format compact
+else
+    echo "==> tflint not installed, skipping local lint (brew install tflint); the pipeline still runs it"
+fi
+
 # --- 5. Push -----------------------------------------------------------------
 echo "==> pushing $BRANCH"
 git push -u origin "$BRANCH"

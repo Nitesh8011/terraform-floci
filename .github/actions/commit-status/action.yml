@@ -1,0 +1,60 @@
+name: commit-status
+description: >
+  Post a commit status (the pending/success/failure mark next to a commit and on its PR)
+  through GitHub's API. The pipeline runs locally with act, so GitHub can't show its
+  result by itself: each job reports its own status with this action.
+  API: POST /repos/{owner}/{repo}/statuses/{sha}
+
+inputs:
+  context:
+    description: "Name shown on the PR, e.g. terraform/checks (also what branch protection can require)"
+    required: true
+  state:
+    description: "pending | success | failure | error, or a job.status value (success | failure | cancelled)"
+    required: true
+  description:
+    description: "Short text next to the status (GitHub keeps the first 140 characters)"
+    required: false
+    default: ""
+  token:
+    description: "GitHub token. Empty = skip (local runs without -s GITHUB_TOKEN)"
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: post commit status
+      shell: bash
+      env:
+        CONTEXT: ${{ inputs.context }}
+        STATE: ${{ inputs.state }}
+        DESCRIPTION: ${{ inputs.description }}
+        TOKEN: ${{ inputs.token }}
+      run: |
+        if [[ -z "$TOKEN" ]]; then
+          echo "no token: skipping commit status '$CONTEXT'"
+          exit 0
+        fi
+
+        # job.status says "cancelled"; the statuses API calls that "error".
+        [[ "$STATE" == cancelled ]] && STATE=error
+
+        body=$(jq -n \
+          --arg state "$STATE" \
+          --arg context "$CONTEXT" \
+          --arg description "${DESCRIPTION:0:140}" \
+          '{state: $state, context: $context, description: $description}')
+
+        api="${GITHUB_API_URL:-https://api.github.com}"
+        # A status can only be set on a commit GitHub has (pr.sh pushes first).
+        # Never fail the job just because reporting failed.
+        if curl -sSf -o /dev/null -X POST \
+             -H "Authorization: Bearer $TOKEN" \
+             -H "Accept: application/vnd.github+json" \
+             "$api/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+             -d "$body"; then
+          echo "commit status: $CONTEXT = $STATE on ${GITHUB_SHA:0:7}"
+        else
+          echo "::warning::could not post commit status '$CONTEXT' (is ${GITHUB_SHA:0:7} pushed to GitHub?)"
+        fi

@@ -49,7 +49,10 @@ flowchart TB
 - [ ] App tier: Launch template + Auto Scaling Group
 - [ ] Data tier: RDS
 - [ ] Move environments to Terragrunt (`live/<env>/<component>`)
-- [ ] CI/CD pipeline with GitHub Actions, tested locally with `act`
+- [x] CI pipeline (GitHub Actions run locally with `act`): fmt, validate, TFLint, plan comments on PRs (tfcmt)
+- [ ] CI: security scanning (Trivy), cost on every PR (Infracost), nightly drift detection
+
+CI/CD details, usage and roadmap: **[.github/CI.md](.github/CI.md)**.
 
 ## Repository layout
 
@@ -60,8 +63,12 @@ flowchart TB
 ├── variable.tf          # root input variables
 ├── staging.tfvars       # values for the staging environment
 ├── production.tfvars    # values for the production environment
-└── modules/
-    └── vpc/             # VPC, subnets, NAT gateway
+├── modules/
+│   └── vpc/             # VPC, subnets, NAT gateway
+├── .github/             # CI: workflow, setup-tfcmt action, pr.sh
+│   └── CI.md            # how the CI/CD pipeline works
+├── .tflint.hcl          # TFLint rules
+└── .actrc               # default flags for act
 ```
 
 ## Environments

@@ -34,10 +34,12 @@ permissions:
   contents: read
   pull-requests: write # tfcmt: post and update comments
   issues: write # tfcmt: create labels like staging/add-or-update
+  statuses: write # commit statuses (pending/success/failure) shown on the PR
 
 env:
   TF_VERSION: 1.14.3 # keep in step with your local terraform
   TFCMT_VERSION: 4.14.21 # https://github.com/suzuki-shunsuke/tfcmt/releases
+  TFLINT_VERSION: v0.66.0 # https://github.com/terraform-linters/tflint/releases (plugins: .tflint.hcl)
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
   # Inside a container "localhost" is the container itself; Floci is on the host.
@@ -52,10 +54,20 @@ defaults:
 jobs:
   # ---------------------------------------------------------------------------
   checks:
-    name: fmt + validate
+    name: fmt + validate + tflint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # The run happens on this laptop, so the job reports its own status to the
+      # PR: "pending" now, the result at the end (see .github/actions/commit-status).
+      - name: report status (pending)
+        uses: ./.github/actions/commit-status
+        with:
+          context: terraform/checks
+          state: pending
+          description: "fmt, validate, tflint running (local act run)"
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -71,6 +83,32 @@ jobs:
       - name: terraform validate
         run: terraform validate
 
+      - uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      # Plugin versions are pinned in .tflint.hcl. The token only avoids GitHub's
+      # API rate limit when downloading them; it works without one too.
+      - name: tflint --init (download plugins)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: tflint --init --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl"
+
+      # --recursive lints every folder (root and modules/*). Absolute --config so
+      # every folder uses the root .tflint.hcl. Exits non-zero on any issue.
+      - name: tflint
+        run: tflint --recursive --config "$GITHUB_WORKSPACE/.tflint.hcl" --format compact
+
+      # always(): also report when an earlier step failed.
+      - name: report status (result)
+        if: always()
+        uses: ./.github/actions/commit-status
+        with:
+          context: terraform/checks
+          state: ${{ job.status }}
+          description: "fmt, validate, tflint: ${{ job.status }}"
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   # ---------------------------------------------------------------------------
   plan:
     name: plan (${{ matrix.environment }})
@@ -83,6 +121,14 @@ jobs:
         environment: [staging, production]
     steps:
       - uses: actions/checkout@v4
+
+      - name: report status (pending)
+        uses: ./.github/actions/commit-status
+        with:
+          context: terraform/plan (${{ matrix.environment }})
+          state: pending
+          description: "terraform plan running (local act run)"
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -127,6 +173,15 @@ jobs:
             cat plan-comment.md
           fi
 
+      - name: report status (result)
+        if: always()
+        uses: ./.github/actions/commit-status
+        with:
+          context: terraform/plan (${{ matrix.environment }})
+          state: ${{ job.status }}
+          description: "terraform plan: ${{ job.status }} (see the plan comment)"
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   # ---------------------------------------------------------------------------
   apply:
     name: apply (${{ inputs.environment }})
@@ -143,6 +198,15 @@ jobs:
           fi
 
       - uses: actions/checkout@v4
+        id: checkout
+
+      - name: report status (pending)
+        uses: ./.github/actions/commit-status
+        with:
+          context: terraform/apply (${{ inputs.environment }})
+          state: pending
+          description: "terraform apply running (local act run)"
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -177,3 +241,13 @@ jobs:
             echo "::warning::no GITHUB_TOKEN: applying without posting the result"
             terraform apply -no-color tfplan
           fi
+
+      # Only if checkout ran: the branch guard fails before it (and the action lives in the repo).
+      - name: report status (result)
+        if: always() && steps.checkout.outcome == 'success'
+        uses: ./.github/actions/commit-status
+        with:
+          context: terraform/apply (${{ inputs.environment }})
+          state: ${{ job.status }}
+          description: "terraform apply: ${{ job.status }}"
+          token: ${{ secrets.GITHUB_TOKEN }}
