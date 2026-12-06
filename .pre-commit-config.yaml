@@ -11,6 +11,14 @@
 #   pre-commit run terraform_tflint    # run one hook
 #   pre-commit autoupdate              # bump the rev: versions below
 #   git commit --no-verify             # skip hooks (emergencies only; CI still checks)
+#
+# Order: hooks run top to bottom, in the order written below. Cheap and critical
+# first (hygiene, secrets), then Terraform, then the slow Docker-based Checkov scan.
+
+# Stop at the first hook that fails, instead of running the rest.
+# Note: a hook that FIXES files (fmt, whitespace) also counts as failed, so after it
+# fixes something: git add, commit again, and the next hooks run.
+fail_fast: true
 
 repos:
   # General file hygiene
@@ -25,6 +33,13 @@ repos:
       - id: detect-private-key
       - id: no-commit-to-branch # work on feature branches; PRs go into these
         args: [--branch, master, --branch, 3-tier-architecture]
+
+  # Secrets: blocks a commit that contains an access key, token or password
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks-system # uses the brew-installed gitleaks
+        pass_filenames: false # gitleaks reads the staged changes itself
 
   # Terraform: the same checks as the pipeline's checks job
   - repo: https://github.com/antonbabenko/pre-commit-terraform
@@ -48,10 +63,3 @@ repos:
         entry: bridgecrew/checkov:3.4.14 --config-file .checkov.yaml
         pass_filenames: false # scans the whole repo: graph checks need all resources
         files: \.tf$
-
-  # Secrets: blocks a commit that contains an access key, token or password
-  - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.30.1
-    hooks:
-      - id: gitleaks-system # uses the brew-installed gitleaks
-        pass_filenames: false # gitleaks reads the staged changes itself
