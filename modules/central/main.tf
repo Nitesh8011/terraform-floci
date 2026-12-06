@@ -37,9 +37,6 @@ resource "aws_s3_bucket" "vpc_flow_logs" {
   #checkov:skip=CKV_AWS_18:this is the log bucket; access logging would need another log bucket
   #checkov:skip=CKV2_AWS_62:no consumer for object-created events
   bucket = "vpc-flow-logs"
-  tags = {
-    project = "3-tier-architecture"
-  }
 }
 
 resource "aws_s3_bucket_versioning" "vpc_flow_logs" {
