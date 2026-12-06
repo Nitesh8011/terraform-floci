@@ -5,9 +5,9 @@
 # a comment on the PR.
 #
 # Usage:
-#   scripts/pr.sh                  # PR into 3-tier-architecture
-#   BASE=master scripts/pr.sh      # PR into another branch
-#   SKIP_PLAN=1 scripts/pr.sh      # push + PR only, don't run act
+#   .github/scripts/pr.sh                # PR into 3-tier-architecture
+#   BASE=master .github/scripts/pr.sh    # PR into another branch
+#   SKIP_PLAN=1 .github/scripts/pr.sh    # push + PR only, don't run act
 
 set -euo pipefail
 

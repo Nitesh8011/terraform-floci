@@ -1,0 +1,40 @@
+name: setup-tfcmt
+description: >
+  Download a pinned tfcmt release, verify its SHA-256 checksum, and put it on PATH.
+  tfcmt has no official setup action, so this local composite action does it.
+
+inputs:
+  version:
+    description: "tfcmt version without the leading v, e.g. 4.14.21"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: install tfcmt
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        case "$(uname -m)" in
+          x86_64)        arch=amd64 ;;
+          aarch64|arm64) arch=arm64 ;;
+          *) echo "::error::unsupported CPU architecture: $(uname -m)"; exit 1 ;;
+        esac
+
+        file="tfcmt_linux_${arch}.tar.gz"
+        base="https://github.com/suzuki-shunsuke/tfcmt/releases/download/v${VERSION}"
+        tmp="$(mktemp -d)"
+        cd "$tmp"
+
+        curl -sSfLO "$base/$file"
+        # Refuse to run a binary whose checksum doesn't match the release's list.
+        curl -sSfL "$base/tfcmt_${VERSION}_checksums.txt" | grep " ${file}\$" | sha256sum -c -
+
+        tar -xzf "$file" tfcmt
+        mkdir -p "$HOME/.local/bin"
+        mv tfcmt "$HOME/.local/bin/"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/tfcmt" --version
