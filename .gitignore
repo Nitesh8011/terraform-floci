@@ -6,6 +6,7 @@
 modules/**/.terraform.lock.hcl
 tfplan
 plan-comment.md
+checkov-results.json
 
 # Floci emulator data
 .floci-data/

@@ -37,6 +37,18 @@ repos:
           # one shared config for every folder (same reason as in the pipeline)
           - --args=--config=__GIT_WORKING_DIR__/.tflint.hcl
 
+  # Security: Checkov, from its pinned Docker image (same version as the pipeline's
+  # CHECKOV_VERSION; keep both in step). Settings: .checkov.yaml. Runs when .tf files
+  # are staged; a failed check stops the commit.
+  - repo: local
+    hooks:
+      - id: checkov
+        name: Checkov (security scan)
+        language: docker_image
+        entry: bridgecrew/checkov:3.4.14 --config-file .checkov.yaml
+        pass_filenames: false # scans the whole repo: graph checks need all resources
+        files: \.tf$
+
   # Secrets: blocks a commit that contains an access key, token or password
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.30.1

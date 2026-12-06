@@ -53,7 +53,8 @@ flowchart TB
 - [x] CI: pass/fail statuses on PRs, required by a ruleset before merging
 - [x] pre-commit hooks: fmt, validate, TFLint, secrets (gitleaks) on every commit
 - [x] CD: `apply.sh` shows the plan, asks for confirmation, and only promotes to production what staging already runs
-- [ ] CI: security scanning (Trivy), cost on every PR (Infracost), nightly drift detection
+- [x] CI: security scanning with Checkov (pre-commit + required PR check); 2 findings to fix
+- [ ] CI: cost on every PR (Infracost), nightly drift detection
 
 CI/CD details, usage and roadmap: **[.github/CI.md](.github/CI.md)**.
 
@@ -79,6 +80,7 @@ CI/CD details, usage and roadmap: **[.github/CI.md](.github/CI.md)**.
 │       ├── pr.sh            # push + open PR + run the plan pipeline
 │       └── apply.sh         # after merge: plan, confirm, apply one environment
 ├── .tflint.hcl          # TFLint rules
+├── .checkov.yaml        # Checkov (security scan) settings
 ├── .pre-commit-config.yaml  # checks on every git commit
 └── .actrc               # default flags for act
 ```
