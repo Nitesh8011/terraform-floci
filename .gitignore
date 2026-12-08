@@ -13,3 +13,6 @@ infracost.json
 
 # Floci emulator data
 .floci-data/
+
+# Local secrets
+.env
