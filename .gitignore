@@ -7,6 +7,9 @@ modules/**/.terraform.lock.hcl
 tfplan
 plan-comment.md
 checkov-results.json
+# plan JSON holds real values from state; infracost output from manual runs
+plan.json
+infracost.json
 
 # Floci emulator data
 .floci-data/

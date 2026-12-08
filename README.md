@@ -54,7 +54,8 @@ flowchart TB
 - [x] pre-commit hooks: fmt, validate, TFLint, secrets (gitleaks) on every commit
 - [x] CD: `apply.sh` shows the plan, asks for confirmation, and only promotes to production what staging already runs
 - [x] CI: security scanning with Checkov (pre-commit + required PR check); 2 findings to fix
-- [ ] CI: cost on every PR (Infracost), nightly drift detection
+- [x] CI: cost estimate on every PR (Infracost, needs a free API key)
+- [x] Nightly drift detection (`drift.sh` + launchd, reports to GitHub issues)
 
 CI/CD details, usage and roadmap: **[.github/CI.md](.github/CI.md)**.
 
@@ -72,13 +73,16 @@ CI/CD details, usage and roadmap: **[.github/CI.md](.github/CI.md)**.
 ├── .github/
 │   ├── CI.md            # how the CI/CD pipeline works
 │   ├── workflows/
-│   │   └── terraform.yaml   # the pipeline: checks, plan, apply
+│   │   ├── terraform.yaml   # the pipeline: checks, security, plan (+ cost), apply
+│   │   └── drift.yaml       # nightly: does the real infrastructure match the code?
 │   ├── actions/
 │   │   ├── setup-tfcmt/     # installs tfcmt (plan/apply PR comments)
+│   │   ├── setup-infracost/ # installs Infracost (cost comments)
 │   │   └── commit-status/   # reports pass/fail to the PR
 │   └── scripts/
 │       ├── pr.sh            # push + open PR + run the plan pipeline
-│       └── apply.sh         # after merge: plan, confirm, apply one environment
+│       ├── apply.sh         # after merge: plan, confirm, apply one environment
+│       └── drift.sh         # nightly drift check (install it with: drift.sh install)
 ├── .tflint.hcl          # TFLint rules
 ├── .checkov.yaml        # Checkov (security scan) settings
 ├── .pre-commit-config.yaml  # checks on every git commit

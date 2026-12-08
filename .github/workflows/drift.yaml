@@ -1,0 +1,187 @@
+name: drift
+
+# Nightly drift check: does the real infrastructure still match the code on the
+# apply branch? Runs LOCALLY with act, started by .github/scripts/drift.sh (which
+# launchd runs every night). Reports to a GitHub issue per environment:
+#   drift or unapplied changes -> open/update "Drift detected: <env>" (label: drift)
+#   clean                      -> close that issue
+#
+# No `schedule:` trigger on purpose: GitHub would ALSO run it in the cloud, where
+# there is no Floci, and it would fail every night.
+#
+#   act workflow_dispatch -W .github/workflows/drift.yaml -s GITHUB_TOKEN="$(gh auth token)"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write # open, update and close the drift issues
+
+env:
+  TF_VERSION: 1.14.3 # same as terraform.yaml
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  FLOCI_ENDPOINT: http://host.docker.internal:4566
+  TF_VAR_aws_endpoint: http://host.docker.internal:4566
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  drift:
+    name: drift (${{ matrix.environment }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false # check every environment even if one fails
+      matrix:
+        environment: [staging, production]
+    env:
+      TARGET: ${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: terraform init -backend-config="endpoints={s3=\"$FLOCI_ENDPOINT\"}"
+
+      - name: select workspace
+        run: terraform workspace select -or-create=true "$TARGET"
+
+      # Two questions, two plans (-detailed-exitcode: 0 = no changes, 1 = error, 2 = changes):
+      #   drift:   real infrastructure vs state  (changed outside Terraform, e.g. by hand)
+      #            terraform plan -refresh-only
+      #   pending: code vs real infrastructure   (merged but never applied, or drift to undo)
+      #            terraform plan
+      # The lists come from the plan JSON, not the exit code: a refresh-only plan
+      # also exits 2 when only outputs change.
+      - name: check for drift
+        id: check
+        run: |
+          if [[ -z "$(terraform state list)" ]]; then
+            echo "::notice::$TARGET was never applied (empty state): nothing to compare"
+            echo "result=not-deployed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          set +e # read the exit codes ourselves
+          terraform plan -refresh-only -detailed-exitcode -no-color \
+            -var-file="$TARGET.tfvars" -out=drift.tfplan > drift.txt 2>&1
+          drift_rc=$?
+          terraform plan -detailed-exitcode -no-color \
+            -var-file="$TARGET.tfvars" -out=pending.tfplan > pending.txt 2>&1
+          pending_rc=$?
+          set -e
+
+          echo "===== terraform plan -refresh-only (drift) ====="; cat drift.txt
+          echo "===== terraform plan (pending) ====="; cat pending.txt
+          if [[ $drift_rc == 1 || $pending_rc == 1 ]]; then
+            echo "::error::terraform plan failed, see above"
+            exit 1
+          fi
+
+          # "- `address`: update" lines for the issue
+          terraform show -json drift.tfplan |
+            jq -r '.resource_drift[]? | "- `\(.address)`: \(.change.actions | join(", "))"' > drift.md
+          terraform show -json pending.tfplan |
+            jq -r '.resource_changes[]? | select(.change.actions != ["no-op"])
+                   | "- `\(.address)`: \(.change.actions | join(", "))"' > pending.md
+
+          if [[ -s drift.md || -s pending.md ]]; then
+            result=changed
+          else
+            result=clean
+          fi
+          echo "drifted resources: $(wc -l < drift.md), pending changes: $(wc -l < pending.md) -> $result"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+
+      # Open/update or close the issue through GitHub's API (curl: the act image may
+      # not have the gh CLI). Without a token it only prints what it would post.
+      - name: report (GitHub issue)
+        if: steps.check.outputs.result == 'changed' || steps.check.outputs.result == 'clean'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESULT: ${{ steps.check.outputs.result }}
+        run: |
+          title="Drift detected: $TARGET"
+          now="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+
+          api() { # api METHOD PATH [JSON]
+            curl -sSf -X "$1" \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY$2" \
+              ${3:+-d "$3"}
+          }
+
+          if [[ "$RESULT" == changed ]]; then
+            {
+              echo "**Environment:** \`$TARGET\` · **checked:** $now · **code:** [\`${GITHUB_SHA:0:7}\`]($commit_url)"
+              echo
+              if [[ -s drift.md ]]; then
+                echo "### Changed outside Terraform (drift)"
+                cat drift.md
+                echo
+                echo "Keep the change: add it to the code and open a PR. Undo it: \`.github/scripts/apply.sh $TARGET\` (puts back what the code says)."
+                echo
+              fi
+              if [[ -s pending.md ]]; then
+                echo "### Code that isn't applied yet"
+                cat pending.md
+                echo
+                echo "Merged but not applied? \`.github/scripts/apply.sh $TARGET\`"
+                echo
+              fi
+              echo "<details><summary>plan output</summary>"
+              echo
+              echo '```'
+              head -c 25000 drift.txt; echo; head -c 25000 pending.txt # issue bodies max out at 65536 chars
+              echo '```'
+              echo "</details>"
+              echo
+              echo "_Updated by the nightly drift check (.github/workflows/drift.yaml). Closes itself when \`$TARGET\` is clean._"
+            } > body.md
+          fi
+
+          if [[ -z "$GITHUB_TOKEN" ]]; then
+            echo "no GITHUB_TOKEN: not touching issues. Result: $RESULT"
+            [[ -f body.md ]] && cat body.md
+            exit 0
+          fi
+
+          # The issue for this environment, if one is open
+          number=$(api GET "/issues?state=open&labels=drift&per_page=100" |
+            jq -r --arg t "$title" '[.[] | select(.title == $t and (.pull_request | not))][0].number // empty')
+
+          if [[ "$RESULT" == changed ]]; then
+            if [[ -n "$number" ]]; then
+              api PATCH "/issues/$number" "$(jq -n --rawfile body body.md '{body: $body}')" > /dev/null
+              echo "updated issue #$number"
+            else
+              # the label may already exist (422): fine
+              api POST /labels '{"name":"drift","color":"d93f0b","description":"Real infrastructure differs from the code"}' > /dev/null 2>&1 || true
+              number=$(api POST /issues "$(jq -n --arg t "$title" --rawfile body body.md \
+                '{title: $t, body: $body, labels: ["drift"]}')" | jq -r .number)
+              echo "opened issue #$number"
+            fi
+          elif [[ -n "$number" ]]; then
+            api POST "/issues/$number/comments" \
+              "$(jq -n --arg b "Clean again on $now at [\`${GITHUB_SHA:0:7}\`]($commit_url). Closing." '{body: $b}')" > /dev/null
+            api PATCH "/issues/$number" '{"state":"closed","state_reason":"completed"}' > /dev/null
+            echo "closed issue #$number"
+          else
+            echo "clean, no open issue"
+          fi
+
+      # Red when something needs attention, so drift.sh (and you) can tell.
+      - name: fail if drifted
+        if: steps.check.outputs.result == 'changed'
+        run: |
+          echo "::error::$TARGET does not match the code, see the 'Drift detected: $TARGET' issue"
+          exit 1

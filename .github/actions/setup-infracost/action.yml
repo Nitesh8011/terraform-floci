@@ -1,0 +1,40 @@
+name: setup-infracost
+description: >
+  Download a pinned Infracost release, verify its SHA-256 checksum, and put it on PATH.
+  (Same idea as setup-tfcmt. On GitHub's cloud runners, infracost/actions/setup does this.)
+
+inputs:
+  version:
+    description: "Infracost version without the leading v, e.g. 0.10.50"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: install infracost
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        case "$(uname -m)" in
+          x86_64)        arch=amd64 ;;
+          aarch64|arm64) arch=arm64 ;;
+          *) echo "::error::unsupported CPU architecture: $(uname -m)"; exit 1 ;;
+        esac
+
+        file="infracost-linux-${arch}.tar.gz"
+        base="https://github.com/infracost/infracost/releases/download/v${VERSION}"
+        tmp="$(mktemp -d)"
+        cd "$tmp"
+
+        curl -sSfLO "$base/$file"
+        # Each release file has its own .sha256 ("<hash>  <file>"); refuse a mismatch.
+        curl -sSfL "$base/$file.sha256" | sha256sum -c -
+
+        tar -xzf "$file"   # contains one binary: infracost-linux-<arch>
+        mkdir -p "$HOME/.local/bin"
+        mv "infracost-linux-${arch}" "$HOME/.local/bin/infracost"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/infracost" --version
