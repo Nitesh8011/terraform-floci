@@ -93,9 +93,21 @@ if [[ -n "${SKIP_PLAN:-}" ]]; then
     exit 0
 fi
 
+# Cost estimate: the Infracost key from the environment, or the one saved by
+# `infracost auth login`. No key = the pipeline skips the cost step.
+secrets=(-s GITHUB_TOKEN="$(gh auth token)")
+if [[ -z "${INFRACOST_API_KEY:-}" ]] && command -v infracost >/dev/null; then
+    INFRACOST_API_KEY="$(infracost configure get api_key 2>/dev/null || true)"
+fi
+if [[ -n "${INFRACOST_API_KEY:-}" ]]; then
+    secrets+=(-s INFRACOST_API_KEY="$INFRACOST_API_KEY")
+else
+    echo "==> no Infracost key: the plan runs without a cost estimate"
+fi
+
 echo "==> running $WORKFLOW with act (plan for PR #$PR_NUMBER)"
 act workflow_dispatch \
     -W "$WORKFLOW" \
     --input action=plan \
     --input pr_number="$PR_NUMBER" \
-    -s GITHUB_TOKEN="$(gh auth token)"
+    "${secrets[@]}"

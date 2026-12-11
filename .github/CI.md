@@ -18,8 +18,8 @@ comments and the labels.
 | Apply after merge | Deploy the merged code, report on the PR | `terraform apply` + tfcmt | 🟡 Built, first real run pending |
 | Status on the PR | Did the local pipeline pass? (✅/❌ on the PR's commit) | GitHub commit status API | ✅ Done |
 | Security scan | Is anything insecure? | Checkov (pre-commit + `security` job, required to merge) | ✅ Done, currently ❌ on 2 findings to fix |
-| Cost on every PR | How much will this change cost per month? | Infracost | 📋 Planned |
-| Nightly drift detection | Did anything change outside Terraform? | `terraform plan -refresh-only` + GitHub issue | 📋 Planned |
+| Cost on every PR | How much will this change cost per month? | Infracost (in the `plan` job, comment per environment) | 🟡 Built, needs your free API key |
+| Nightly drift detection | Did anything change outside Terraform? Anything merged but not applied? | `drift.yaml` + launchd + GitHub issue | 🟡 Built, first real run after the first apply |
 
 More ideas, in priority order: [Suggested additions](#suggested-additions).
 
@@ -37,8 +37,9 @@ More ideas, in priority order: [Suggested additions](#suggested-additions).
                  ├─ checks            fmt → init → validate → tflint
                  ├─ security          Checkov  (in parallel with checks)
                  │                    every job also reports pending → success/failure on the commit
-                 ├─ plan (staging)    tfcmt plan  ─► comment + label on PR #N   (next: infracost)
-                 └─ plan (production) tfcmt plan  ─► comment + label on PR #N
+                 ├─ plan (staging)    tfcmt plan  ─► comment + label on PR #N
+                 │                    infracost   ─► cost comment on PR #N   (if a key is set)
+                 └─ plan (production) the same for production
 
 2. REVIEW AND MERGE                       (on GitHub)
 
@@ -47,8 +48,10 @@ More ideas, in priority order: [Suggested additions](#suggested-additions).
    apply.sh production  staging has this commit? → plan → type "production" → act apply ─► "Apply Result (production)" on PR #N
    each successful apply moves the git tag applied/<env> to that commit (visible under Tags on GitHub)
 
-4. EVERY NIGHT (planned)                  (launchd on the Mac)
-   act ... drift.yaml  ─► GitHub issue "Drift detected: <env>", closed again when clean
+4. EVERY NIGHT                            (launchd on the Mac runs .github/scripts/drift.sh)
+   drift.sh  fresh copy of origin/3-tier-architecture → act drift.yaml (per environment)
+             plan -refresh-only (changed by hand?) + plan (merged, not applied?)
+             ─► GitHub issue "Drift detected: <env>", closed again when clean
 ```
 
 ## Using it
@@ -63,6 +66,7 @@ More ideas, in priority order: [Suggested additions](#suggested-additions).
 | terraform | `brew install terraform` | local checks in `pr.sh` |
 | tflint | `brew install tflint` | local lint in `pr.sh` and the pre-commit hooks (the pipeline runs it anyway) |
 | pre-commit, gitleaks | `brew install pre-commit gitleaks`, then `pre-commit install` once per clone | checks on every `git commit` (see [pre-commit hooks](#pre-commit-hooks)) |
+| infracost (optional) | `brew install infracost`, then `infracost auth login` (free account) | `pr.sh` reads the saved key and passes it to the pipeline; without it, no cost comment |
 
 Floci must be running and reachable on `localhost:4566` (see [README](../README.md#getting-started)).
 
@@ -110,6 +114,25 @@ The apply job itself also refuses any branch other than `3-tier-architecture`.
 | `applied/<env>` tag | **Deployments**: every job with `environment:` is recorded with its commit and time |
 | Your `gh` token | OIDC: only the `production` environment can get production credentials |
 
+### Nightly drift check
+
+```bash
+.github/scripts/drift.sh                  # run it now
+.github/scripts/drift.sh install          # every night at 02:00 (or: install 07:30)
+launchctl kickstart gui/$(id -u)/com.terraform-floci.drift   # trigger the installed job once
+tail -f ~/Library/Logs/terraform-floci-drift.log             # its output
+.github/scripts/drift.sh uninstall        # stop it
+```
+
+`drift.sh` never touches your working copy. It keeps its own clone in `~/.cache/terraform-floci-drift`,
+resets it to `origin/3-tier-architecture`, and runs [`drift.yaml`](workflows/drift.yaml) there with
+`act`. If something is off you get a macOS notification and a GitHub issue per environment
+(label `drift`), with the resources and what to do. The next clean run closes the issue.
+
+Needs, at run time: the Mac awake (launchd catches up after sleep, not after shutdown), Docker
+running, Floci up. Otherwise it notifies you and exits. The installed job runs the script from
+this folder, so keep the repo where it is (reinstall if you move it).
+
 ### Run parts by hand (no push, no comments)
 
 ```bash
@@ -124,8 +147,11 @@ act workflow_dispatch -W .github/workflows/terraform.yaml --input action=plan   
 |---|---|---|
 | [`.github/scripts/pr.sh`](scripts/pr.sh) | Launcher on your Mac: guards, local checks, push, PR, starts `act` | You |
 | [`.github/scripts/apply.sh`](scripts/apply.sh) | After merging: guards, shows the plan, asks you to confirm, starts the apply job | You |
-| [`.github/workflows/terraform.yaml`](workflows/terraform.yaml) | The pipeline: `checks`, `security`, `plan` (per environment), `apply` | `act` |
+| [`.github/scripts/drift.sh`](scripts/drift.sh) | Nightly: fresh clone of the merged code, starts the drift workflow; `install` / `uninstall` the launchd job | launchd (or you) |
+| [`.github/workflows/terraform.yaml`](workflows/terraform.yaml) | The pipeline: `checks`, `security`, `plan` (per environment, with cost), `apply` | `act` |
+| [`.github/workflows/drift.yaml`](workflows/drift.yaml) | Drift check per environment, reports to GitHub issues | `act`, from `drift.sh` |
 | [`.github/actions/setup-tfcmt/action.yml`](actions/setup-tfcmt/action.yml) | Reusable step: downloads tfcmt, verifies its SHA-256, adds it to PATH | `plan` and `apply` jobs |
+| [`.github/actions/setup-infracost/action.yml`](actions/setup-infracost/action.yml) | Same for Infracost | `plan` job (only with a key) |
 | [`.github/actions/commit-status/action.yml`](actions/commit-status/action.yml) | Reusable step: posts a commit status (pending / success / failure) to GitHub | every job, at its start and end |
 | [`.tflint.hcl`](../.tflint.hcl) | TFLint rules and pinned plugin versions | `checks` job, `pr.sh`, pre-commit |
 | [`.checkov.yaml`](../.checkov.yaml) | Checkov settings (what to scan, output) | `security` job and pre-commit |
@@ -313,12 +339,13 @@ What changes once it's active:
 
 | What | Version | Change it in |
 |---|---|---|
-| Terraform | 1.14.3 | `TF_VERSION` in the workflow (keep in step with your local version) |
+| Terraform | 1.14.3 | `TF_VERSION` in **both** workflows (keep in step with your local version) |
 | AWS provider | ~> 6.0 (exact version in the lock file) | `provider.tf`, `.terraform.lock.hcl` |
 | tfcmt | 4.14.21 | `TFCMT_VERSION` in the workflow |
 | TFLint | v0.66.0 | `TFLINT_VERSION` in the workflow |
 | TFLint rulesets | terraform 0.17.0, aws 0.50.0 | `.tflint.hcl` |
 | Checkov | 3.4.14 | `CHECKOV_VERSION` in the workflow **and** the image tag in `.pre-commit-config.yaml` |
+| Infracost | 0.10.50 | `INFRACOST_VERSION` in the workflow |
 | pre-commit hooks | see each `rev:` | `.pre-commit-config.yaml` (`pre-commit autoupdate`) |
 | act runner image | `catthehacker/ubuntu:act-latest` | `.actrc` |
 
@@ -360,52 +387,79 @@ also scans Kubernetes, Helm, Dockerfiles, CloudFormation and GitHub Actions file
 | **Trivy for container images** (CVEs), next to Checkov for IaC | When the app tier has images |
 | Central dashboard (Prisma Cloud, paid) | Not for this project |
 
-### 2. Cost estimate on every PR with Infracost
+### 2. Cost estimate on every PR ✅ (Infracost)
 
-**Goal:** each PR shows how much the change adds or removes per month, per environment.
+**Built:** the `plan` job prices each environment's saved plan and posts a cost comment next to
+the plan comment. Missing: your API key, then the first run.
 
-- **Tool:** [Infracost](https://github.com/infracost/infracost). It reads the Terraform plan JSON
-  and prices it with **real AWS list prices** (Floci itself is free, but the estimate shows what
-  this would cost on AWS).
-- **Setup:** a free API key (`infracost auth login`), passed to `act` as a secret:
-  `-s INFRACOST_API_KEY=...`. Never commit it.
-- **Where:** in the `plan` job, after tfcmt:
-  1. `terraform show -json tfplan > plan.json`
-  2. `infracost breakdown --path plan.json --format json --out-file infracost.json`
-  3. `infracost comment github --path infracost.json --pull-request $PR_NUMBER --behavior update`
-     (one comment per environment, updated on re-runs)
-- **Better:** compare against the base branch (`infracost diff`), so the comment shows the
-  *change* ("+$X/month") and not only the total.
-- **What you'll see:** the VPC and subnets are free; the NAT Gateway has an hourly charge plus
-  data processing, so it shows up as the first real cost.
+**One-time setup:**
 
-**Done when:** every plan run leaves a cost comment next to the plan comment.
+```bash
+brew install infracost
+infracost auth login          # free account; saves the key in ~/.config/infracost
+```
 
-### 3. Nightly drift detection
+`pr.sh` reads that key (or `INFRACOST_API_KEY` from your environment) and passes it to `act` as a
+secret. With no key the pipeline prints a notice and skips the cost step.
 
-**Goal:** find out every morning whether anything changed outside Terraform, for example
-someone editing a resource by hand. Also catch merged changes that were never applied.
+**How it works** (in the `plan` job, after tfcmt):
 
-- **New workflow:** `.github/workflows/drift.yaml`, a job per environment:
-  - `terraform plan -refresh-only -detailed-exitcode` for **drift** (exit code `0` = clean,
-    `2` = drifted, `1` = error)
-  - `terraform plan -detailed-exitcode` for **pending changes** (merged but not applied)
-- **Reporting:** open or update a GitHub issue "Drift detected: `<env>`" with the
-  `drift` label and the plan summary (with `gh issue create` / `gh issue edit`). Close it
-  automatically when the next run is clean.
-- **Scheduling, the local twist:** don't use `on: schedule` in the workflow. GitHub would also
-  run it in the cloud, fail every night (no Floci), and email you. Instead, schedule it **on the
-  Mac** with `launchd` (macOS's cron), e.g. at 02:00:
-  `act workflow_dispatch -W .github/workflows/drift.yaml -s GITHUB_TOKEN=...`.
-  The Mac must be on and Docker running.
-- **Test it:** cause drift by hand, then run the job:
-  ```bash
-  aws --endpoint-url http://localhost:4566 ec2 create-tags \
-    --resources <vpc-id> --tags Key=EditedBy,Value=hand
-  ```
+1. `terraform show -json tfplan > plan.json`: the plan holds the **current state and the planned
+   one**, so the estimate is a *diff* ("+$32/month") as well as a new total
+2. `infracost breakdown --path plan.json --project-name <env>`: prices it with **AWS list prices**
+   for the region in the tfvars (Floci is free; this is what it would cost on AWS)
+3. `infracost comment github --behavior update --tag infracost-<env>`: one comment per
+   environment, updated in place on every run
 
-**Done when:** a hand-made change produces a drift issue the next morning, and the issue closes
-after the drift is fixed.
+**Choices worth knowing:**
+
+- **Informational, not a gate:** `continue-on-error`, no commit status, not in the ruleset. A pricing
+  API outage shouldn't block a merge. Organisations that gate on cost use *Infracost policies* or
+  a budget threshold, usually as a warning first.
+- **Nothing uploaded:** `INFRACOST_ENABLE_CLOUD=false`. The CLI only sends the price-relevant
+  attributes (type, region, size) to the pricing API, never the plan or state.
+- **Usage-based costs** (NAT Gateway data processed, S3 requests) show as "depends on usage". An
+  `infracost-usage.yml` with estimates (`--usage-file`) fills them in.
+
+**What you'll see:** the VPC and subnets are free; the NAT Gateway has an hourly charge (about
+$32/month in us-east-1) plus data processing, so it's the first real cost.
+
+### 3. Nightly drift detection ✅
+
+**Built:** [`drift.yaml`](workflows/drift.yaml) + [`drift.sh`](scripts/drift.sh) (see
+[Nightly drift check](#nightly-drift-check) to install it). It can only find something once an
+environment has been applied; until then it reports "never applied, nothing to compare".
+
+**Two questions per environment:**
+
+| Check | Command | Finds |
+|---|---|---|
+| Drift | `terraform plan -refresh-only` | Real infrastructure ≠ state: changed or deleted **outside Terraform** |
+| Pending | `terraform plan` | Code ≠ real infrastructure: **merged but not applied** (or drift the next apply would undo) |
+
+The resource lists come from the plan JSON (`resource_drift`, `resource_changes`), not only the exit
+code, so a changed output alone doesn't count as drift.
+
+**Reporting:** an issue "Drift detected: `<env>`" (label `drift`) listing the resources and what to
+do, updated each night while it lasts and **closed automatically** by the next clean run. The job
+fails, so `drift.sh` sends a macOS notification. (Issues opened with your own token don't notify
+you on GitHub, hence the notification.)
+
+**Why local `launchd`, not `on: schedule`:** GitHub would also run a scheduled workflow in the
+cloud, fail every night (no Floci), and email you.
+
+**Test it** once staging is applied:
+
+```bash
+aws --endpoint-url http://localhost:4566 --region us-east-2 ec2 create-tags \
+  --resources <vpc-id> --tags Key=EditedBy,Value=hand
+.github/scripts/drift.sh      # -> issue "Drift detected: staging"
+.github/scripts/apply.sh staging   # undo it, then run drift.sh again -> issue closed
+```
+
+**What organisations add on top:** Slack or Teams alerts instead of issues, checks every few
+hours, and auto-remediation for some resources (re-apply automatically), usually through
+Terraform Cloud, Spacelift or env0, which have drift detection built in.
 
 ---
 

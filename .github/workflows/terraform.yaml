@@ -41,6 +41,7 @@ env:
   TFCMT_VERSION: 4.14.21 # https://github.com/suzuki-shunsuke/tfcmt/releases
   TFLINT_VERSION: v0.66.0 # https://github.com/terraform-linters/tflint/releases (plugins: .tflint.hcl)
   CHECKOV_VERSION: 3.4.14 # https://github.com/bridgecrewio/checkov/releases (also in .pre-commit-config.yaml)
+  INFRACOST_VERSION: 0.10.50 # https://github.com/infracost/infracost/releases
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
   # Inside a container "localhost" is the container itself; Floci is on the host.
@@ -176,6 +177,13 @@ jobs:
       fail-fast: false # one environment failing shouldn't hide the other's plan
       matrix:
         environment: [staging, production]
+    env:
+      # Free key from `infracost auth login`; pr.sh passes it as a secret. Empty = no cost step.
+      # (Secrets can't be used in `if:` directly, so it goes through env.)
+      INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+      INFRACOST_SKIP_UPDATE_CHECK: "true"
+      # Only price the plan; don't upload runs to Infracost Cloud (their paid dashboard).
+      INFRACOST_ENABLE_CLOUD: "false"
     steps:
       - uses: actions/checkout@v4
 
@@ -229,6 +237,41 @@ jobs:
             echo "----- comment that would be posted -----"
             cat plan-comment.md
           fi
+
+      # Cost estimate: prices the saved plan with AWS list prices (Floci is free; this
+      # is what the same change would cost on AWS). Informational: it never fails the
+      # plan, so it has no status of its own and isn't required by the ruleset.
+      - uses: ./.github/actions/setup-infracost
+        if: env.INFRACOST_API_KEY != ''
+        with:
+          version: ${{ env.INFRACOST_VERSION }}
+
+      - name: cost estimate (infracost)
+        if: env.INFRACOST_API_KEY != ''
+        continue-on-error: true # pricing API down or key expired: still a valid plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          TARGET: ${{ matrix.environment }}
+        run: |
+          # The plan JSON holds the current state AND the planned one, so Infracost
+          # shows the change ("+$32/month") as well as the new total.
+          terraform show -json tfplan > plan.json
+          infracost breakdown --path plan.json --project-name "$TARGET" \
+            --format json --out-file infracost.json
+          infracost output --path infracost.json --format diff   # into the act log
+
+          if [[ -n "$PR_NUMBER" && -n "$GITHUB_TOKEN" ]]; then
+            # --tag: one comment per environment, updated in place on every run
+            infracost comment github --path infracost.json \
+              --repo "$GITHUB_REPOSITORY" --pull-request "$PR_NUMBER" \
+              --github-token "$GITHUB_TOKEN" \
+              --behavior update --tag "infracost-$TARGET"
+          fi
+
+      - name: skip cost estimate (no key)
+        if: env.INFRACOST_API_KEY == ''
+        run: echo "::notice::no INFRACOST_API_KEY, skipping the cost estimate (see .github/CI.md)"
 
       - name: report status (result)
         if: always()
