@@ -97,8 +97,7 @@ read -r -p "Type the environment name ($ENV) to apply, anything else to cancel: 
 echo "==> applying $ENV with act"
 act workflow_dispatch \
     -W "$WORKFLOW" \
-    --input action=apply \
-    --input environment="$ENV" \
+    -e <(printf '{"ref":"refs/heads/%s","inputs":{"action":"apply","environment":"%s"}}' "$APPLY_BRANCH" "$ENV") \
     -s GITHUB_TOKEN="$(gh auth token)"
 
 # Only reached if act succeeded (set -e stops the script on a failed apply).
