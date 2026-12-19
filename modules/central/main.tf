@@ -55,11 +55,13 @@ resource "aws_kms_key_policy" "vpc_flow_logs" {
   })
 }
 
+
+# flow logs bucket
 resource "aws_s3_bucket" "vpc_flow_logs" {
   #checkov:skip=CKV_AWS_144:per-region log buckets by design (transfer cost, data residency)
   #checkov:skip=CKV_AWS_18:this is the log bucket; access logging would need another log bucket
   #checkov:skip=CKV2_AWS_62:no consumer for object-created events
-  bucket = "vpc-flow-logs"
+  bucket = "vpc-flow-logs-${data.aws_caller_identity.current.account_id}-${data.aws_region.current.region}"
 }
 
 resource "aws_s3_bucket_versioning" "vpc_flow_logs" {
@@ -82,6 +84,11 @@ resource "aws_s3_bucket_lifecycle_configuration" "vpc_flow_logs" {
   rule {
     id     = "flow-log-lifecycle"
     status = "Enabled"
+
+    noncurrent_version_expiration {
+      noncurrent_days           = 30
+      newer_noncurrent_versions = 2
+    }
 
     abort_incomplete_multipart_upload {
       days_after_initiation = 7
@@ -160,6 +167,20 @@ resource "aws_s3_bucket_policy" "vpc_flow_logs" {
           }
           ArnLike = {
             "aws:SourceArn" = "arn:aws:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:*"
+          }
+        }
+      },
+      {
+        Sid    = "httpsonlyrequest"
+        Effect = "Deny",
+        Principal = {
+          Service = "delivery.logs.amazonaws.com"
+        }
+        Action   = "s3:*",
+        Resource = aws_s3_bucket.vpc_flow_logs.arn,
+        Condition = {
+          Bool = {
+            "aws:SecureTransport" = "false"
           }
         }
       }
