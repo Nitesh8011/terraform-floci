@@ -32,9 +32,17 @@ resource "aws_subnet" "public_subnets" {
   }
 }
 
+resource "aws_eip" "nat_eip" {
+  domain = "vpc"
+  tags = {
+    Name = "nat-gateway-eip"
+  }
+}
+
 resource "aws_nat_gateway" "primary_nat_gateway" {
-  vpc_id            = aws_vpc.primary_vpc.id
-  availability_mode = "regional"
+  allocation_id = aws_eip.nat_eip.id
+  subnet_id     = aws_subnet.public_subnets[0].id
+  depends_on    = [aws_internet_gateway.primary_vpc]
 }
 
 
