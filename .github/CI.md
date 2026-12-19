@@ -163,8 +163,9 @@ act workflow_dispatch -W .github/workflows/terraform.yaml --input action=plan   
 ### pre-commit hooks
 
 The fastest feedback: checks on your staged files **at every `git commit`**, before anything is
-pushed. A failing hook stops the commit. Hooks that fix files (`terraform_fmt`, whitespace,
-final newline) change them; `git add` the fixes and commit again.
+pushed. A failing hook stops the commit. `terraform_fmt` fixes and
+stages files itself, and fails only if it can't format one. The whitespace and final newline hooks
+also fix files, but stop the commit: `git add` the fixes and commit again.
 
 | Hook | Catches |
 |---|---|

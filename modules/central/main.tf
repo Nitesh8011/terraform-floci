@@ -86,8 +86,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "vpc_flow_logs" {
     status = "Enabled"
 
     noncurrent_version_expiration {
-      noncurrent_days           = 30
-      newer_noncurrent_versions = 2
+      noncurrent_days = 30
     }
 
     abort_incomplete_multipart_upload {
@@ -171,13 +170,14 @@ resource "aws_s3_bucket_policy" "vpc_flow_logs" {
         }
       },
       {
-        Sid    = "httpsonlyrequest"
-        Effect = "Deny",
-        Principal = {
-          Service = "delivery.logs.amazonaws.com"
-        }
-        Action   = "s3:*",
-        Resource = aws_s3_bucket.vpc_flow_logs.arn,
+        Sid       = "httpsonlyrequest"
+        Effect    = "Deny",
+        Principal = "*"
+        Action    = "s3:*",
+        Resource = [
+          aws_s3_bucket.vpc_flow_logs.arn,
+          "${aws_s3_bucket.vpc_flow_logs.arn}/*"
+        ]
         Condition = {
           Bool = {
             "aws:SecureTransport" = "false"
