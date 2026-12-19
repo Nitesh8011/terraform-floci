@@ -21,11 +21,34 @@ resource "aws_kms_key_policy" "vpc_flow_logs" {
         Action = "kms:*"
         Effect = "Allow"
         Principal = {
-          AWS = "*"
+          AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"
         }
 
         Resource = "*"
         Sid      = "Enable IAM User Permissions"
+      },
+      {
+        Sid    = "AllowLogDelivery"
+        Effect = "Allow"
+        Principal = {
+          Service = "delivery.logs.amazonaws.com"
+        }
+        Action = [
+          "kms:Encrypt",
+          "kms:Decrypt",
+          "kms:ReEncrypt*",
+          "kms:GenerateDataKey*",
+          "kms:DescribeKey"
+        ]
+        Resource = "*"
+        Condition = {
+          StringEquals = {
+            "aws:SourceAccount" = data.aws_caller_identity.current.account_id
+          }
+          ArnLike = {
+            "aws:SourceArn" = "arn:aws:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:*"
+          }
+        }
       },
     ]
     Version = "2012-10-17"
@@ -68,7 +91,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "vpc_flow_logs" {
       storage_class = "STANDARD_IA"
     }
     transition {
-      days          = 30
+      days          = 60
       storage_class = "GLACIER"
     }
     expiration {

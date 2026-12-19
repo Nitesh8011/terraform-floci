@@ -80,8 +80,9 @@ resource "aws_flow_log" "primary_vpc" {
   traffic_type         = "ALL"
   vpc_id               = aws_vpc.primary_vpc.id
   destination_options {
-    file_format        = "parquet"
-    per_hour_partition = true
+    file_format                = "parquet"
+    per_hour_partition         = true
+    hive_compatible_partitions = true
   }
 }
 
