@@ -36,6 +36,8 @@ provider "aws" {
   skip_metadata_api_check     = true
   skip_requesting_account_id  = true
 
+  s3_use_path_style = true
+
   endpoints {
     s3          = var.aws_endpoint
     sts         = var.aws_endpoint
@@ -43,6 +45,7 @@ provider "aws" {
     elb         = var.aws_endpoint
     autoscaling = var.aws_endpoint
     rds         = var.aws_endpoint
+    kms         = var.aws_endpoint
   }
 
   default_tags {
