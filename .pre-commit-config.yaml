@@ -1,6 +1,6 @@
 # pre-commit: checks that run on your staged files at every `git commit`,
-# before anything reaches CI. A failing hook stops the commit; hooks that fix
-# files (fmt, whitespace) change them, then you `git add` and commit again.
+# before anything reaches CI. A failing hook stops the commit. terraform fmt fixes and
+# re-stages files by itself; after a whitespace fix you `git add` and commit again.
 #
 # One-time setup on a machine:
 #   brew install pre-commit tflint gitleaks
@@ -16,8 +16,8 @@
 # first (hygiene, secrets), then Terraform, then the slow Docker-based Checkov scan.
 
 # Stop at the first hook that fails, instead of running the rest.
-# Note: a hook that FIXES files (fmt, whitespace) also counts as failed, so after it
-# fixes something: git add, commit again, and the next hooks run.
+# Note: the whitespace hooks count as failed when they fix a file, so after that:
+# git add, commit again, and the next hooks run. terraform fmt passes after fixing.
 fail_fast: true
 
 repos:
@@ -41,11 +41,21 @@ repos:
       - id: gitleaks-system # uses the brew-installed gitleaks
         pass_filenames: false # gitleaks reads the staged changes itself
 
+  # Terraform format: formats the staged files, stages the result and passes.
+  # Fails only if terraform can't format a file (e.g. a syntax error).
+  - repo: local
+    hooks:
+      - id: terraform_fmt
+        name: Terraform fmt (auto-fix)
+        language: system
+        entry: bash -c 'terraform fmt "$@" && git add -- "$@"' --
+        files: \.(tf|tfvars)$
+        require_serial: true # git add can't run in parallel
+
   # Terraform: the same checks as the pipeline's checks job
   - repo: https://github.com/antonbabenko/pre-commit-terraform
     rev: v1.109.6
     hooks:
-      - id: terraform_fmt
       - id: terraform_validate
       - id: terraform_tflint
         args:

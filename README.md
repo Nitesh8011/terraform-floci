@@ -97,7 +97,7 @@ Each environment is a Terraform **workspace** with a matching `.tfvars` file. Fl
 | Environment | Workspace | Account (access key) | Region | VPC CIDR |
 |---|---|---|---|---|
 | Staging | `staging` | `222222222222` | `us-east-2` | `10.20.0.0/16` |
-| Production | `production` | `333333333333` | `us-east-1` | `30.40.0.0/16` |
+| Production | `production` | `333333333333` | `us-east-1` | `10.40.0.0/16` |
 
 ## Prerequisites
 
