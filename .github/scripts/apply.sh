@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 #
 # Apply merged code to ONE environment, after showing the plan and asking you
-# to confirm. The apply itself runs in the pipeline (act), which posts
-# "Apply Result (<env>)" on the merged PR.
+# to confirm. How it applies depends on where the environment lives:
+#
+#   <env>.tfvars exists   workspace: the pipeline (act) applies it and posts
+#                         "Apply Result (<env>)" on the merged PR
+#   only live/<env>/      Terragrunt: applied from here with `run --all`, which
+#                         orders the units by their dependencies
+#
+# <env>.tfvars wins when both exist, because the state is still in the workspace:
+# applying from live/ would create everything a second time. Delete <env>.tfvars
+# only after its state has been migrated; that is what switches it to Terragrunt.
 #
 # Promotion: production only accepts the exact commit staging already runs.
 # Each successful apply moves the git tag applied/<env> to the applied commit
 # and pushes it, so GitHub's Tags page shows what each environment runs.
 #
 # Usage:
+#   .github/scripts/apply.sh central       # shared resources (flow log bucket, KMS)
 #   .github/scripts/apply.sh staging
 #   .github/scripts/apply.sh production
 
@@ -34,16 +43,27 @@ cd "$(git rev-parse --show-toplevel)"
 # --- 1. Which environment ----------------------------------------------------
 ENV="${1:-}"
 case "$ENV" in
-    staging | production) ;;
-    *) die "usage: $0 staging|production" ;;
+    central | staging | production) ;;
+    *) die "usage: $0 central|staging|production" ;;
 esac
 
+if [[ -f "$ENV.tfvars" ]]; then
+    MODE=workspace
+elif [[ -d "live/$ENV" ]]; then
+    MODE=terragrunt
+else
+    die "no $ENV.tfvars and no live/$ENV: nothing to apply"
+fi
+echo "==> $ENV is managed with: $MODE"
+
 # --- 2. Tools ----------------------------------------------------------------
-for cmd in git gh terraform act; do
+tools=(git gh terraform act)
+[[ "$MODE" == terragrunt ]] && tools=(git terraform terragrunt jq)
+for cmd in "${tools[@]}"; do
     command -v "$cmd" >/dev/null || die "'$cmd' is not installed"
 done
 docker info >/dev/null 2>&1 || die "Docker is not running"
-gh auth status >/dev/null 2>&1 || die "gh is not logged in (run: gh auth login)"
+[[ "$MODE" == terragrunt ]] || gh auth status >/dev/null 2>&1 || die "gh is not logged in (run: gh auth login)"
 
 # --- 3. Only merged, up-to-date code -----------------------------------------
 BRANCH=$(git branch --show-current)
@@ -67,15 +87,29 @@ if [[ "$ENV" == production ]]; then
 fi
 
 # --- 5. Show the plan --------------------------------------------------------
-# TF_WORKSPACE picks the workspace for these commands only, without changing
-# the workspace you have selected in this folder.
-export TF_WORKSPACE="$ENV"
-
-echo "==> terraform plan for $ENV (commit $(git rev-parse --short HEAD))"
-terraform init -input=false >/dev/null
-
+echo "==> plan for $ENV (commit $(git rev-parse --short HEAD))"
 rc=0
-terraform plan -input=false -var-file="$ENV.tfvars" -detailed-exitcode || rc=$?
+if [[ "$MODE" == workspace ]]; then
+    # TF_WORKSPACE picks the workspace for these commands only, without changing
+    # the workspace you have selected in this folder.
+    export TF_WORKSPACE="$ENV"
+    terraform init -input=false >/dev/null
+    terraform plan -input=false -var-file="$ENV.tfvars" -detailed-exitcode || rc=$?
+else
+    # Without remote_state the state file sits in .terragrunt-cache, and deleting
+    # that cache loses track of everything that was created.
+    units=$(terragrunt find --working-dir "live/$ENV" --json --no-tips | jq -r '.[].path')
+    [[ -n "$units" ]] || die "no units (terragrunt.hcl) in live/$ENV"
+    while read -r unit; do
+        config=$(terragrunt render --json --working-dir "live/$ENV/$unit" --no-tips) ||
+            die "can't read live/$ENV/$unit"
+        jq -e '.remote_state' >/dev/null <<<"$config" ||
+            die "live/$ENV/$unit has no remote_state: add it to live/root.hcl first"
+    done <<<"$units"
+
+    terragrunt run --all --working-dir "live/$ENV" --non-interactive --no-tips -- \
+        plan -input=false -detailed-exitcode || rc=$?
+fi
 # -detailed-exitcode: 0 = no changes, 1 = error, 2 = changes to apply
 case "$rc" in
     0)
@@ -84,21 +118,26 @@ case "$rc" in
         exit 0
         ;;
     2) ;;
-    *) die "terraform plan failed" ;;
+    *) die "plan failed" ;;
 esac
 
 # --- 6. Confirm --------------------------------------------------------------
 echo
-echo "The pipeline will make a fresh plan of this same commit and apply it."
+echo "A fresh plan of this same commit will be made and applied."
 read -r -p "Type the environment name ($ENV) to apply, anything else to cancel: " answer
 [[ "$answer" == "$ENV" ]] || die "cancelled, nothing applied"
 
-# --- 7. Apply in the pipeline, then record it --------------------------------
-echo "==> applying $ENV with act"
-act workflow_dispatch \
-    -W "$WORKFLOW" \
-    -e <(printf '{"ref":"refs/heads/%s","inputs":{"action":"apply","environment":"%s"}}' "$APPLY_BRANCH" "$ENV") \
-    -s GITHUB_TOKEN="$(gh auth token)"
+# --- 7. Apply, then record it ------------------------------------------------
+echo "==> applying $ENV ($MODE)"
+if [[ "$MODE" == workspace ]]; then
+    act workflow_dispatch \
+        -W "$WORKFLOW" \
+        -e <(printf '{"ref":"refs/heads/%s","inputs":{"action":"apply","environment":"%s"}}' "$APPLY_BRANCH" "$ENV") \
+        -s GITHUB_TOKEN="$(gh auth token)"
+else
+    terragrunt run --all --working-dir "live/$ENV" --non-interactive --no-tips -- \
+        apply -input=false
+fi
 
-# Only reached if act succeeded (set -e stops the script on a failed apply).
+# Only reached if the apply succeeded (set -e stops the script on a failed apply).
 mark_applied

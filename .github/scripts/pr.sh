@@ -29,6 +29,13 @@ for cmd in git gh terraform; do
 done
 gh auth status >/dev/null 2>&1 || die "gh is not logged in (run: gh auth login)"
 
+# Terragrunt is only needed once there is something in live/.
+HAS_LIVE=""
+if [[ -n "$(git ls-files 'live/*terragrunt.hcl')" ]]; then
+    HAS_LIVE=1
+    command -v terragrunt >/dev/null || die "'terragrunt' is not installed (brew install terragrunt)"
+fi
+
 if [[ -z "${SKIP_PLAN:-}" ]]; then
     command -v act >/dev/null || die "'act' is not installed (brew install act)"
     docker info >/dev/null 2>&1 || die "Docker is not running"
@@ -58,6 +65,17 @@ terraform fmt -check -recursive || die "files not formatted: run 'terraform fmt 
 
 echo "==> terraform validate"
 terraform validate
+
+if [[ -n "$HAS_LIVE" ]]; then
+    echo "==> terragrunt hcl fmt --check"
+    terragrunt hcl fmt --check --working-dir live --no-tips ||
+        die "live/ not formatted: run 'terragrunt hcl fmt --working-dir live' and commit"
+
+    # Broken HCL, missing inputs, or inputs the module doesn't have.
+    echo "==> terragrunt hcl validate --inputs"
+    terragrunt hcl validate --inputs --strict --working-dir live --no-tips --log-level warn ||
+        die "live/ has invalid Terragrunt config, see above"
+fi
 
 # Optional locally (the pipeline always runs it): catches lint issues before pushing.
 if command -v tflint >/dev/null; then
@@ -103,6 +121,13 @@ if [[ -n "${INFRACOST_API_KEY:-}" ]]; then
     secrets+=(-s INFRACOST_API_KEY="$INFRACOST_API_KEY")
 else
     echo "==> no Infracost key: the plan runs without a cost estimate"
+fi
+
+# The pipeline plans the environments that still use workspaces (<env>.tfvars).
+# Terragrunt units aren't planned on the PR yet: .github/CI.md, suggestion 10.
+if [[ -n "$HAS_LIVE" ]]; then
+    echo "==> note: live/ is checked above but not planned on the PR yet."
+    echo "    see its plan with: terragrunt run --all --working-dir live/<env> -- plan"
 fi
 
 echo "==> running $WORKFLOW with act (plan for PR #$PR_NUMBER)"

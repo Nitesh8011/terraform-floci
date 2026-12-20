@@ -1,6 +1,4 @@
-data "aws_caller_identity" "current" {}
-data "aws_region" "current" {}
-
+# KMS key for vpc flow bucket
 resource "aws_kms_key" "vpc_flow_logs" {
   description             = "KSM key for vpc log flow bucket"
   deletion_window_in_days = 7
@@ -21,7 +19,7 @@ resource "aws_kms_key_policy" "vpc_flow_logs" {
         Action = "kms:*"
         Effect = "Allow"
         Principal = {
-          AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"
+          AWS = "arn:aws:iam::${var.aws_central_account_id}:root"
         }
 
         Resource = "*"
@@ -43,10 +41,10 @@ resource "aws_kms_key_policy" "vpc_flow_logs" {
         Resource = "*"
         Condition = {
           StringEquals = {
-            "aws:SourceAccount" = data.aws_caller_identity.current.account_id
+            "aws:SourceAccount" = var.aws_central_account_id
           }
           ArnLike = {
-            "aws:SourceArn" = "arn:aws:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:*"
+            "aws:SourceArn" = "arn:aws:logs:${var.aws_central_region}:${var.aws_central_account_id}:*"
           }
         }
       },
@@ -56,19 +54,13 @@ resource "aws_kms_key_policy" "vpc_flow_logs" {
 }
 
 
-# flow logs bucket
+# Flow log bucket
 resource "aws_s3_bucket" "vpc_flow_logs" {
   #checkov:skip=CKV_AWS_144:per-region log buckets by design (transfer cost, data residency)
   #checkov:skip=CKV_AWS_18:this is the log bucket; access logging would need another log bucket
   #checkov:skip=CKV2_AWS_62:no consumer for object-created events
-  bucket = "vpc-flow-logs-${data.aws_caller_identity.current.account_id}-${data.aws_region.current.region}"
-}
-
-resource "aws_s3_bucket_versioning" "vpc_flow_logs" {
-  bucket = aws_s3_bucket.vpc_flow_logs.id
-  versioning_configuration {
-    status = "Enabled"
-  }
+  #checkov:skip=CKV_AWS_21:logs buckets versioning doesn;t make sense
+  bucket = "vpc-flow-logs-${var.aws_central_account_id}-${var.aws_central_region}"
 }
 
 resource "aws_s3_bucket_ownership_controls" "vpc_flow_logs" {
@@ -141,14 +133,14 @@ resource "aws_s3_bucket_policy" "vpc_flow_logs" {
           Service = "delivery.logs.amazonaws.com"
         }
         Action   = "s3:PutObject"
-        Resource = "${aws_s3_bucket.vpc_flow_logs.arn}/AWSLogs/aws-account-id=${data.aws_caller_identity.current.account_id}/*"
+        Resource = "${aws_s3_bucket.vpc_flow_logs.arn}/AWSLogs/aws-account-id=${var.aws_central_account_id}/*"
         Condition = {
           StringEquals = {
-            "aws:SourceAccount" = data.aws_caller_identity.current.account_id
+            "aws:SourceAccount" = var.aws_central_account_id
             "s3:x-amz-acl"      = "bucket-owner-full-control"
           }
           ArnLike = {
-            "aws:SourceArn" = "arn:aws:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:*"
+            "aws:SourceArn" = "arn:aws:logs:${var.aws_central_region}:${var.aws_central_account_id}:*"
           }
         }
       },
@@ -162,10 +154,10 @@ resource "aws_s3_bucket_policy" "vpc_flow_logs" {
         Resource = aws_s3_bucket.vpc_flow_logs.arn
         Condition = {
           StringEquals = {
-            "aws:SourceAccount" = data.aws_caller_identity.current.account_id
+            "aws:SourceAccount" = var.aws_central_account_id
           }
           ArnLike = {
-            "aws:SourceArn" = "arn:aws:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:*"
+            "aws:SourceArn" = "arn:aws:logs:${var.aws_central_region}:${var.aws_central_account_id}:*"
           }
         }
       },

@@ -1,0 +1,14 @@
+# Floci: the local AWS emulator. Start: docker compose up -d --wait
+# Data is kept in .floci-data/, so it survives restarts and `docker compose down`.
+services:
+  floci:
+    image: floci/floci:2.7.0
+    container_name: floci
+    restart: unless-stopped
+    ports:
+      - "4566:4566"
+    environment:
+      FLOCI_STORAGE_MODE: persistent
+    volumes:
+      - ./.floci-data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
