@@ -20,10 +20,13 @@ permissions:
 
 env:
   TF_VERSION: 1.14.3 # same as terraform.yaml
+  TERRAGRUNT_VERSION: 1.2.4 # same as terraform.yaml
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
   FLOCI_ENDPOINT: http://host.docker.internal:4566
-  TF_VAR_aws_endpoint: http://host.docker.internal:4566
+  TG_TF_PATH: terraform
+  TG_NO_TIPS: "true"
+  TG_NO_COLOR: "true"
 
 defaults:
   run:
@@ -36,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false # check every environment even if one fails
       matrix:
-        environment: [staging, production]
+        environment: [central, staging, production]
     env:
       TARGET: ${{ matrix.environment }}
     steps:
@@ -47,13 +50,11 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
-      - name: terraform init
-        run: terraform init -backend-config="endpoints={s3=\"$FLOCI_ENDPOINT\"}"
+      - uses: ./.github/actions/setup-terragrunt
+        with:
+          version: ${{ env.TERRAGRUNT_VERSION }}
 
-      - name: select workspace
-        run: terraform workspace select -or-create=true "$TARGET"
-
-      # Two questions, two plans (-detailed-exitcode: 0 = no changes, 1 = error, 2 = changes):
+      # Two questions, two plans per unit (-detailed-exitcode: 0 = no changes, 1 = error, 2 = changes):
       #   drift:   real infrastructure vs state  (changed outside Terraform, e.g. by hand)
       #            terraform plan -refresh-only
       #   pending: code vs real infrastructure   (merged but never applied, or drift to undo)
@@ -63,34 +64,53 @@ jobs:
       - name: check for drift
         id: check
         run: |
-          if [[ -z "$(terraform state list)" ]]; then
-            echo "::notice::$TARGET was never applied (empty state): nothing to compare"
+          units=""
+          if [[ -d "live/$TARGET" ]]; then
+            units=$(terragrunt find --dag --json --working-dir "live/$TARGET" | jq -r '.[].path')
+          fi
+
+          : > drift.md; : > pending.md; : > drift.txt; : > pending.txt
+          deployed=0
+          failed=0
+          for unit in $units; do
+            tg=(terragrunt run --working-dir "live/$TARGET/$unit" --tf-forward-stdout --)
+            echo "===== $TARGET/$unit ====="
+
+            # No state (Terraform exits 1 then) or an empty one: never applied.
+            # pull exits 0 for both, so a real error (Floci down) still stops the job.
+            state=$("${tg[@]}" state pull)
+            if [[ -z "$state" || "$(jq '.resources | length' <<<"$state")" == 0 ]]; then
+              echo "::notice::$TARGET/$unit was never applied: nothing to compare"
+              continue
+            fi
+            deployed=1
+
+            for check in drift pending; do
+              args=(plan -no-color -detailed-exitcode -out="$PWD/$check.tfplan")
+              [[ "$check" == drift ]] && args+=(-refresh-only)
+              rc=0
+              "${tg[@]}" "${args[@]}" > out.txt 2>&1 || rc=$?
+              { echo "# $unit"; cat out.txt; } | tee -a "$check.txt"
+              if [[ "$rc" != 0 && "$rc" != 2 ]]; then
+                echo "::error::$TARGET/$unit: terragrunt plan failed, see above"
+                failed=1
+                continue 2
+              fi
+              "${tg[@]}" show -json "$PWD/$check.tfplan" > "$check.json"
+            done
+
+            # "- `unit: address`: update" lines for the issue
+            jq -r --arg u "$unit" '.resource_drift[]?
+              | "- `\($u): \(.address)`: \(.change.actions | join(", "))"' drift.json >> drift.md
+            jq -r --arg u "$unit" '.resource_changes[]? | select(.change.actions != ["no-op"])
+              | "- `\($u): \(.address)`: \(.change.actions | join(", "))"' pending.json >> pending.md
+          done
+
+          [[ "$failed" == 0 ]] || exit 1
+          if [[ "$deployed" == 0 ]]; then
             echo "result=not-deployed" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          set +e # read the exit codes ourselves
-          terraform plan -refresh-only -detailed-exitcode -no-color \
-            -var-file="$TARGET.tfvars" -out=drift.tfplan > drift.txt 2>&1
-          drift_rc=$?
-          terraform plan -detailed-exitcode -no-color \
-            -var-file="$TARGET.tfvars" -out=pending.tfplan > pending.txt 2>&1
-          pending_rc=$?
-          set -e
-
-          echo "===== terraform plan -refresh-only (drift) ====="; cat drift.txt
-          echo "===== terraform plan (pending) ====="; cat pending.txt
-          if [[ $drift_rc == 1 || $pending_rc == 1 ]]; then
-            echo "::error::terraform plan failed, see above"
-            exit 1
-          fi
-
-          # "- `address`: update" lines for the issue
-          terraform show -json drift.tfplan |
-            jq -r '.resource_drift[]? | "- `\(.address)`: \(.change.actions | join(", "))"' > drift.md
-          terraform show -json pending.tfplan |
-            jq -r '.resource_changes[]? | select(.change.actions != ["no-op"])
-                   | "- `\(.address)`: \(.change.actions | join(", "))"' > pending.md
 
           if [[ -s drift.md || -s pending.md ]]; then
             result=changed

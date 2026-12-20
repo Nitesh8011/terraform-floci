@@ -15,7 +15,7 @@ remote_state {
     access_key = "test"
     secret_key = "test"
     endpoints = {
-      s3 = "http://localhost:4566"
+      s3 = local.floci_endpoint
     }
 
     use_path_style              = true
@@ -41,10 +41,10 @@ generate "provider" {
       s3_use_path_style           = true
 
       endpoints {
-        s3  = "http://localhost:4566"
-        sts = "http://localhost:4566"
-        ec2 = "http://localhost:4566"
-        kms = "http://localhost:4566"
+        s3  = "${local.floci_endpoint}"
+        sts = "${local.floci_endpoint}"
+        ec2 = "${local.floci_endpoint}"
+        kms = "${local.floci_endpoint}"
       }
 
       default_tags {
@@ -59,5 +59,7 @@ generate "provider" {
 }
 
 locals {
+  floci_endpoint = get_env("FLOCI_ENDPOINT", "http://localhost:4566")
+
   env = read_terragrunt_config(find_in_parent_folders("env.hcl")).locals
 }
