@@ -57,6 +57,7 @@ repos:
     rev: v1.109.6
     hooks:
       - id: terraform_validate
+        exclude: ^live/ # Terragrunt folders hold no .tf files; the modules are validated instead
       - id: terraform_tflint
         args:
           # one shared config for every folder (same reason as in the pipeline)
