@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # Push the current branch, open (or reuse) its pull request, then run the
-# Terraform plan pipeline locally with act. The pipeline posts the plan as
-# a comment on the PR.
+# Terragrunt plan pipeline locally with act. The pipeline posts the plan of
+# every unit in live/ as a comment on the PR.
 #
 # Usage:
 #   .github/scripts/pr.sh                # PR into 3-tier-architecture
@@ -24,7 +24,7 @@ die() {
 cd "$(git rev-parse --show-toplevel)"
 
 # --- 1. Tools --------------------------------------------------------------
-for cmd in git gh terraform; do
+for cmd in git gh terraform terragrunt; do
     command -v "$cmd" >/dev/null || die "'$cmd' is not installed"
 done
 gh auth status >/dev/null 2>&1 || die "gh is not logged in (run: gh auth login)"
@@ -56,8 +56,20 @@ fi
 echo "==> terraform fmt -check"
 terraform fmt -check -recursive || die "files not formatted: run 'terraform fmt -recursive' and commit"
 
-echo "==> terraform validate"
-terraform validate
+echo "==> terraform validate (modules)"
+for dir in modules/*/; do
+    terraform -chdir="$dir" init -backend=false -input=false >/dev/null
+    terraform -chdir="$dir" validate || die "$dir is not valid, see above"
+done
+
+echo "==> terragrunt hcl fmt --check"
+terragrunt hcl fmt --check --working-dir live --no-tips ||
+    die "live/ not formatted: run 'terragrunt hcl fmt --working-dir live' and commit"
+
+# Broken HCL, missing inputs, or inputs the module doesn't have.
+echo "==> terragrunt hcl validate --inputs"
+terragrunt hcl validate --inputs --strict --working-dir live --no-tips --log-level warn ||
+    die "live/ has invalid Terragrunt config, see above"
 
 # Optional locally (the pipeline always runs it): catches lint issues before pushing.
 if command -v tflint >/dev/null; then

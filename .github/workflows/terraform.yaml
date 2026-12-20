@@ -27,26 +27,30 @@ on:
       environment:
         description: "Environment to apply (apply only)"
         type: choice
-        options: [staging, production]
+        options: [central, staging, production]
         default: staging
 
 permissions:
   contents: read
   pull-requests: write # tfcmt: post and update comments
-  issues: write # tfcmt: create labels like staging/add-or-update
+  issues: write # tfcmt: create labels like staging/vpc/add-or-update
   statuses: write # commit statuses (pending/success/failure) shown on the PR
 
 env:
   TF_VERSION: 1.14.3 # keep in step with your local terraform
+  TERRAGRUNT_VERSION: 1.2.4 # https://github.com/gruntwork-io/terragrunt/releases; keep in step with your local one
   TFCMT_VERSION: 4.14.21 # https://github.com/suzuki-shunsuke/tfcmt/releases
   TFLINT_VERSION: v0.66.0 # https://github.com/terraform-linters/tflint/releases (plugins: .tflint.hcl)
   CHECKOV_VERSION: 3.4.14 # https://github.com/bridgecrewio/checkov/releases (also in .pre-commit-config.yaml)
   INFRACOST_VERSION: 0.10.50 # https://github.com/infracost/infracost/releases
   TF_IN_AUTOMATION: "true"
   TF_INPUT: "false"
+  TG_TF_PATH: terraform # Terragrunt looks for OpenTofu (tofu) first
+  TG_NO_TIPS: "true"
+  TG_NO_COLOR: "true"
   # Inside a container "localhost" is the container itself; Floci is on the host.
+  # live/root.hcl reads this for the provider and the state backend.
   FLOCI_ENDPOINT: http://host.docker.internal:4566
-  TF_VAR_aws_endpoint: http://host.docker.internal:4566
   APPLY_BRANCH: 3-tier-architecture
 
 defaults:
@@ -56,7 +60,7 @@ defaults:
 jobs:
   # ---------------------------------------------------------------------------
   checks:
-    name: fmt + validate + tflint
+    name: fmt + validate + terragrunt + tflint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +72,7 @@ jobs:
         with:
           context: terraform/checks
           state: pending
-          description: "fmt, validate, tflint running (local act run)"
+          description: "fmt, validate, terragrunt, tflint running (local act run)"
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: hashicorp/setup-terraform@v3
@@ -79,11 +83,25 @@ jobs:
       - name: terraform fmt
         run: terraform fmt -check -recursive -diff
 
-      - name: terraform init (no backend)
-        run: terraform init -backend=false
+      # live/ has no .tf files of its own, so validate the modules it uses.
+      - name: terraform validate (every module)
+        run: |
+          for dir in modules/*/; do
+            echo "== $dir"
+            terraform -chdir="$dir" init -backend=false > /dev/null
+            terraform -chdir="$dir" validate
+          done
 
-      - name: terraform validate
-        run: terraform validate
+      - uses: ./.github/actions/setup-terragrunt
+        with:
+          version: ${{ env.TERRAGRUNT_VERSION }}
+
+      - name: terragrunt hcl fmt
+        run: terragrunt hcl fmt --check --diff --working-dir live
+
+      # Broken HCL, missing inputs, or inputs the module doesn't have.
+      - name: terragrunt hcl validate (inputs)
+        run: terragrunt hcl validate --inputs --strict --working-dir live --log-level warn
 
       - uses: terraform-linters/setup-tflint@v6
         with:
@@ -108,7 +126,7 @@ jobs:
         with:
           context: terraform/checks
           state: ${{ job.status }}
-          description: "fmt, validate, tflint: ${{ job.status }}"
+          description: "fmt, validate, terragrunt, tflint: ${{ job.status }}"
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------------------
@@ -176,7 +194,7 @@ jobs:
     strategy:
       fail-fast: false # one environment failing shouldn't hide the other's plan
       matrix:
-        environment: [staging, production]
+        environment: [central, staging, production]
     env:
       # Free key from `infracost auth login`; pr.sh passes it as a secret. Empty = no cost step.
       # (Secrets can't be used in `if:` directly, so it goes through env.)
@@ -192,7 +210,7 @@ jobs:
         with:
           context: terraform/plan (${{ matrix.environment }})
           state: pending
-          description: "terraform plan running (local act run)"
+          description: "terragrunt plan running (local act run)"
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: hashicorp/setup-terraform@v3
@@ -200,45 +218,71 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
+      - uses: ./.github/actions/setup-terragrunt
+        with:
+          version: ${{ env.TERRAGRUNT_VERSION }}
+
       - uses: ./.github/actions/setup-tfcmt
         with:
           version: ${{ env.TFCMT_VERSION }}
 
-      - name: terraform init
-        run: terraform init -backend-config="endpoints={s3=\"$FLOCI_ENDPOINT\"}"
-
-      - name: select workspace
-        run: terraform workspace select -or-create=true "${{ matrix.environment }}"
-
-      # tfcmt runs `terraform plan`, prints its output, and posts a summary comment.
-      #   -var target:<env>  separate comment and labels per environment
-      #   -patch             update this environment's previous comment instead of adding one
-      #   -output <file>     no PR given: write the comment to a file instead of posting
-      #   -build-url <url>   act invents a run ID, so the default "CI link" would 404;
-      #                      link to the planned commit instead
-      - name: terraform plan (tfcmt)
+      # An environment is a folder in live/, and each unit in it has its own state, so
+      # each unit gets its own plan, comment and labels (target: staging/vpc).
+      # tfcmt runs the plan, prints its output, and posts a summary comment.
+      #   -var target:<unit>  separate comment and labels per unit
+      #   -patch              update this unit's previous comment instead of adding one
+      #   -output <file>      no PR given: write the comment to a file instead of posting
+      #   -build-url <url>    act invents a run ID, so the default "CI link" would 404;
+      #                       link to the planned commit instead
+      #   --tf-forward-stdout print Terraform's output as it is; tfcmt can't read it
+      #                       with Terragrunt's log prefix on every line
+      - name: terragrunt plan (tfcmt)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ inputs.pr_number }}
           TARGET: ${{ matrix.environment }}
         run: |
-          if [[ -n "$PR_NUMBER" ]]; then
-            where=(-pr "$PR_NUMBER")
-          else
-            where=(-output plan-comment.md)
+          # Units of this environment, dependencies first. None yet = nothing to do.
+          units=""
+          if [[ -d "live/$TARGET" ]]; then
+            units=$(terragrunt find --dag --json --working-dir "live/$TARGET" | jq -r '.[].path')
+          fi
+          if [[ -z "$units" ]]; then
+            echo "::notice::no units in live/$TARGET yet: nothing to plan"
+            exit 0
           fi
 
-          # workspace and tfvars both come from the matrix, so they can't mismatch
           commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
-          tfcmt "${where[@]}" -build-url "$commit_url" -var "target:$TARGET" plan -patch -- \
-            terraform plan -no-color -var-file="$TARGET.tfvars" -out=tfplan
+          mkdir -p "$PWD/plans"
+          failed=0
+          for unit in $units; do
+            name="$TARGET/$unit"
+            out="$PWD/plans/${unit//\//-}" # absolute: Terraform runs inside .terragrunt-cache
+            echo "===== $name ====="
 
-          if [[ -f plan-comment.md ]]; then
-            echo "----- comment that would be posted -----"
-            cat plan-comment.md
-          fi
+            if [[ -n "$PR_NUMBER" ]]; then
+              where=(-pr "$PR_NUMBER")
+            else
+              where=(-output "$out.md")
+            fi
 
-      # Cost estimate: prices the saved plan with AWS list prices (Floci is free; this
+            # Keep going after a failure, so every unit's plan is shown.
+            tfcmt "${where[@]}" -build-url "$commit_url" -var "target:$name" plan -patch -- \
+              terragrunt run --working-dir "live/$name" --tf-forward-stdout -- \
+              plan -no-color -out="$out.tfplan" || { failed=1; continue; }
+
+            # For the cost estimate below (reading a plan needs the unit's providers).
+            terragrunt run --working-dir "live/$name" --tf-forward-stdout -- \
+              show -json "$out.tfplan" > "$out.json"
+
+            if [[ -f "$out.md" ]]; then
+              echo "----- comment that would be posted -----"
+              cat "$out.md"
+            fi
+          done
+          exit "$failed"
+
+      # Cost estimate: prices the saved plans with AWS list prices (Floci is free; this
       # is what the same change would cost on AWS). Informational: it never fails the
       # plan, so it has no status of its own and isn't required by the ruleset.
       - uses: ./.github/actions/setup-infracost
@@ -256,14 +300,19 @@ jobs:
         run: |
           # The plan JSON holds the current state AND the planned one, so Infracost
           # shows the change ("+$32/month") as well as the new total.
-          terraform show -json tfplan > plan.json
-          infracost breakdown --path plan.json --project-name "$TARGET" \
-            --format json --out-file infracost.json
-          infracost output --path infracost.json --format diff   # into the act log
+          paths=()
+          for plan in plans/*.json; do
+            [[ -f "$plan" ]] || { echo "no plans to price"; exit 0; }
+            unit="$(basename "$plan" .json)"
+            infracost breakdown --path "$plan" --project-name "$TARGET/$unit" \
+              --format json --out-file "plans/$unit.infracost"
+            paths+=(--path "plans/$unit.infracost")
+          done
+          infracost output "${paths[@]}" --format diff   # into the act log
 
           if [[ -n "$PR_NUMBER" && -n "$GITHUB_TOKEN" ]]; then
             # --tag: one comment per environment, updated in place on every run
-            infracost comment github --path infracost.json \
+            infracost comment github "${paths[@]}" \
               --repo "$GITHUB_REPOSITORY" --pull-request "$PR_NUMBER" \
               --github-token "$GITHUB_TOKEN" \
               --behavior update --tag "infracost-$TARGET"
@@ -279,7 +328,7 @@ jobs:
         with:
           context: terraform/plan (${{ matrix.environment }})
           state: ${{ job.status }}
-          description: "terraform plan: ${{ job.status }} (see the plan comment)"
+          description: "terragrunt plan: ${{ job.status }} (see the plan comment)"
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------------------
@@ -305,7 +354,7 @@ jobs:
         with:
           context: terraform/apply (${{ inputs.environment }})
           state: pending
-          description: "terraform apply running (local act run)"
+          description: "terragrunt apply running (local act run)"
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - uses: hashicorp/setup-terraform@v3
@@ -313,34 +362,49 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
+      - uses: ./.github/actions/setup-terragrunt
+        with:
+          version: ${{ env.TERRAGRUNT_VERSION }}
+
       - uses: ./.github/actions/setup-tfcmt
         with:
           version: ${{ env.TFCMT_VERSION }}
 
-      - name: terraform init
-        run: terraform init -backend-config="endpoints={s3=\"$FLOCI_ENDPOINT\"}"
-
-      - name: select workspace
-        run: terraform workspace select -or-create=true "${{ inputs.environment }}"
-
-      # Plan and apply in the same job so the applied plan is exactly the one printed here.
-      - name: terraform plan
-        run: terraform plan -no-color -var-file="${{ inputs.environment }}.tfvars" -out=tfplan
-
-      # tfcmt finds the merged PR from the commit and posts "Apply Result (<env>)" on it.
-      # Without a token it just applies.
-      - name: terraform apply (tfcmt)
+      # One unit at a time, dependencies first: a unit is planned only after the units it
+      # depends on are applied, so it sees their real outputs. The applied plan is
+      # exactly the one printed here. Stops at the first unit that fails.
+      # tfcmt finds the merged PR from the commit and posts "Apply Result (<unit>)" on it.
+      - name: terragrunt apply (tfcmt)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET: ${{ inputs.environment }}
         run: |
-          if [[ -n "$GITHUB_TOKEN" ]]; then
-            commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
-            tfcmt -build-url "$commit_url" -var "target:$TARGET" apply -- terraform apply -no-color tfplan
-          else
-            echo "::warning::no GITHUB_TOKEN: applying without posting the result"
-            terraform apply -no-color tfplan
-          fi
+          units=$(terragrunt find --dag --json --working-dir "live/$TARGET" | jq -r '.[].path')
+          [[ -n "$units" ]] || { echo "::error::no units in live/$TARGET"; exit 1; }
+
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+          for unit in $units; do
+            name="$TARGET/$unit"
+            plan="$PWD/${unit//\//-}.tfplan" # absolute: Terraform runs inside .terragrunt-cache
+            tg=(terragrunt run --working-dir "live/$name" --tf-forward-stdout --)
+            echo "===== $name ====="
+
+            rc=0
+            "${tg[@]}" plan -no-color -detailed-exitcode -out="$plan" || rc=$?
+            case "$rc" in
+              0) echo "$name: no changes"; continue ;;
+              2) ;;
+              *) exit "$rc" ;;
+            esac
+
+            if [[ -n "$GITHUB_TOKEN" ]]; then
+              tfcmt -build-url "$commit_url" -var "target:$name" apply -- \
+                "${tg[@]}" apply -no-color "$plan"
+            else
+              echo "::warning::no GITHUB_TOKEN: applying without posting the result"
+              "${tg[@]}" apply -no-color "$plan"
+            fi
+          done
 
       # Only if checkout ran: the branch guard fails before it (and the action lives in the repo).
       - name: report status (result)
@@ -349,5 +413,5 @@ jobs:
         with:
           context: terraform/apply (${{ inputs.environment }})
           state: ${{ job.status }}
-          description: "terraform apply: ${{ job.status }}"
+          description: "terragrunt apply: ${{ job.status }}"
           token: ${{ secrets.GITHUB_TOKEN }}

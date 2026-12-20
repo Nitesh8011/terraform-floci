@@ -66,6 +66,7 @@ More ideas, in priority order: [Suggested additions](#suggested-additions).
 | terraform | `brew install terraform` | local checks in `pr.sh` |
 | tflint | `brew install tflint` | local lint in `pr.sh` and the pre-commit hooks (the pipeline runs it anyway) |
 | pre-commit, gitleaks | `brew install pre-commit gitleaks`, then `pre-commit install` once per clone | checks on every `git commit` (see [pre-commit hooks](#pre-commit-hooks)) |
+| terragrunt | `brew install terragrunt` | `live/`: checks in `pr.sh` and the pre-commit hooks, applies in `apply.sh` |
 | infracost (optional) | `brew install infracost`, then `infracost auth login` (free account) | `pr.sh` reads the saved key and passes it to the pipeline; without it, no cost comment |
 
 Floci must be running and reachable on `localhost:4566` (see [README](../README.md#getting-started)).
@@ -95,13 +96,23 @@ git checkout 3-tier-architecture && git pull
    in sync with GitHub (catches a forgotten `git pull`)
 2. **production only:** refuses unless staging already runs this exact commit
    (the `applied/staging` tag points to it)
-3. shows `terraform plan` for that environment, and stops if there's nothing to change
+3. shows the plan for that environment, and stops if there's nothing to change
 4. asks you to **type the environment name** to confirm
-5. runs the pipeline's apply job with `act`
+5. applies: with the pipeline's apply job (`act`) or with Terragrunt, see below
 6. moves the tag `applied/<env>` to this commit and pushes it: GitHub's **Tags** page shows
    which commit each environment runs
 
 The apply job itself also refuses any branch other than `3-tier-architecture`.
+
+**Workspace or Terragrunt?** `apply.sh` picks by what exists:
+
+| Exists | Applied with |
+|---|---|
+| `<env>.tfvars` (even if `live/<env>/` exists too) | Workspace, through the pipeline. The state is still there. |
+| only `live/<env>/` | `terragrunt run --all` from your Mac: units in dependency order, no PR comment. Refuses if a unit has no `remote_state`. |
+
+So an environment switches to Terragrunt when you delete its `.tfvars`. Do that only **after**
+migrating its state, otherwise Terragrunt creates everything a second time.
 
 #### The same ideas on a real cloud pipeline
 
@@ -163,8 +174,8 @@ act workflow_dispatch -W .github/workflows/terraform.yaml --input action=plan   
 ### pre-commit hooks
 
 The fastest feedback: checks on your staged files **at every `git commit`**, before anything is
-pushed. A failing hook stops the commit. `terraform_fmt` fixes and
-stages files itself, and fails only if it can't format one. The whitespace and final newline hooks
+pushed. A failing hook stops the commit. `terraform_fmt` and `terragrunt_fmt` fix and
+stage files themselves, and fail only if they can't format one. The whitespace and final newline hooks
 also fix files, but stop the commit: `git add` the fixes and commit again.
 
 | Hook | Catches |
@@ -176,6 +187,7 @@ also fix files, but stop the commit: `git add` the fixes and commit again.
 | `detect-private-key` | SSH/TLS private keys |
 | `no-commit-to-branch` | Commits on `master` / `3-tier-architecture` (use a feature branch) |
 | `terraform_fmt`, `terraform_validate`, `terraform_tflint` | Same as the pipeline's `checks` job |
+| `terragrunt_fmt`, `terragrunt_validate` | Unformatted or broken HCL in `live/`, inputs that are missing or that the module doesn't have |
 | `checkov` | Security misconfigurations (runs the pinned Checkov Docker image when `.tf` files are staged) |
 | `gitleaks` | Access keys, tokens, passwords (output is redacted) |
 
@@ -479,7 +491,7 @@ In the order I'd do them, after the three above:
 | 7 | **Policy as code** with OPA / Conftest | Company rules checked on the plan JSON. Examples: every resource has `Project` and `Environment` tags; no `0.0.0.0/0` ingress except port 443 on the ALB; production only in approved regions. | Medium |
 | 8 | **`terraform test`** for the VPC module | Builds the module in Floci, checks subnet count, CIDRs and tags, then destroys it. Runs in `checks`. | Medium |
 | 9 | **terraform-docs** | Generates each module's README (inputs and outputs) and fails CI if it's out of date | Small |
-| 10 | **Adjust for Terragrunt** | When environments move to `live/<env>/<component>`, the plan matrix becomes one job per folder (or `terragrunt run --all plan`), and tfcmt's `target` becomes the folder name | Medium |
+| 10 | **Adjust for Terragrunt** | Scripts and hooks: done. The workflows still only plan the workspace environments. Needs Terragrunt in the container and the Floci URL from an environment variable in `root.hcl` (`localhost` doesn't work there). When environments move to `live/<env>/<component>`, the plan matrix becomes one job per folder (or `terragrunt run --all plan`), and tfcmt's `target` becomes the folder name | Medium |
 
 ### Things to keep as they are
 

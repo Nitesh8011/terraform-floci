@@ -110,15 +110,20 @@ Each environment is a Terraform **workspace** with a matching `.tfvars` file. Fl
 ### 1. Start Floci
 
 ```bash
-docker run -d --name floci \
-  -p 4566:4566 \
-  -e FLOCI_STORAGE_MODE=persistent \
-  -v "$(pwd)/.floci-data:/app/data" \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  floci/floci:latest
+docker compose up -d --wait
 ```
 
-`FLOCI_STORAGE_MODE=persistent` keeps emulated resources in `.floci-data/` across restarts.
+[`compose.yaml`](compose.yaml) keeps the emulated resources in `.floci-data/`, so they survive restarts
+and `docker compose down`.
+
+**Start again from zero** (deletes every emulated resource and all Terraform state, then do step 2 again):
+
+```bash
+docker compose down
+rm -rf .floci-data
+find live -type d -name .terragrunt-cache -prune -exec rm -rf {} +
+docker compose up -d --wait
+```
 
 ### 2. Create the state bucket (once)
 

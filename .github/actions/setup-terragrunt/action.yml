@@ -1,0 +1,39 @@
+name: setup-terragrunt
+description: >
+  Download a pinned Terragrunt release, verify its SHA-256 checksum, and put it on PATH.
+  (Same idea as setup-tfcmt.) Terraform itself comes from hashicorp/setup-terraform.
+
+inputs:
+  version:
+    description: "Terragrunt version without the leading v, e.g. 1.2.4"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: install terragrunt
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        case "$(uname -m)" in
+          x86_64)        arch=amd64 ;;
+          aarch64|arm64) arch=arm64 ;;
+          *) echo "::error::unsupported CPU architecture: $(uname -m)"; exit 1 ;;
+        esac
+
+        file="terragrunt_linux_${arch}"
+        base="https://github.com/gruntwork-io/terragrunt/releases/download/v${VERSION}"
+        tmp="$(mktemp -d)"
+        cd "$tmp"
+
+        curl -sSfLO "$base/$file"
+        # Refuse to run a binary whose checksum doesn't match the release's list.
+        curl -sSfL "$base/SHA256SUMS" | grep " ${file}\$" | sha256sum -c -
+
+        mkdir -p "$HOME/.local/bin"
+        install -m 0755 "$file" "$HOME/.local/bin/terragrunt"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/terragrunt" --version
